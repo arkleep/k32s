@@ -1,0 +1,13 @@
+[build]
+target = "xtensa-esp32-none-elf"
+
+[target.xtensa-esp32-none-elf]
+rustflags = [
+    "-C", "target-feature=-fp",
+    "-C", "link-arg=-nostartfiles",
+    "-C", "link-arg=-T../sdk/esp32.x",
+    "-C", "link-arg=-Wl,-z,max-page-size=16",
+]
+
+[unstable]
+build-std = ["core"]
