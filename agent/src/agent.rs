@@ -1,0 +1,173 @@
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use esp_idf_svc::hal::cpu::Core;
+use esp_idf_svc::nvs::{EspDefaultNvs, EspDefaultNvsPartition, EspNvs};
+use esp_idf_svc::sys;
+use node::{Link, Node};
+use proto::{Capacity, NodeConfig, NodeStatus};
+
+use crate::flash::Partition;
+use crate::network::Network;
+use crate::runtime::{Address, Board, SLOTS};
+use crate::workload::{self, now_us};
+
+const TICK: Duration = Duration::from_millis(50);
+const HEALTHY_US: u64 = 60_000_000;
+const QUICK_REBOOTS: u8 = 3;
+const RETRY: Duration = Duration::from_secs(2);
+const MISSED_POLLS: u32 = 3;
+const WORKLOAD_RAM: u32 = 4 * 1024 * 1024;
+
+fn node_id() -> String {
+    let mut mac = [0; 6];
+    unsafe { sys::esp_efuse_mac_get_default(mac.as_mut_ptr()) };
+    format!("esp32-{:02x}{:02x}{:02x}", mac[3], mac[4], mac[5])
+}
+
+struct Reboots(EspDefaultNvs);
+impl Reboots {
+    const KEY: &'static str = "reboots";
+
+    fn count(&self) -> u8 {
+        let crashes = [
+            sys::esp_reset_reason_t_ESP_RST_PANIC,
+            sys::esp_reset_reason_t_ESP_RST_INT_WDT,
+            sys::esp_reset_reason_t_ESP_RST_TASK_WDT,
+            sys::esp_reset_reason_t_ESP_RST_WDT,
+        ];
+        let crashed = crashes.contains(&unsafe { sys::esp_reset_reason() });
+        let before = self.0.get_u8(Self::KEY).ok().flatten().unwrap_or(0);
+        let count = if crashed { before.saturating_add(1) } else { 0 };
+        self.save(before, count);
+        count
+    }
+    fn save(&self, before: u8, count: u8) {
+        if before != count {
+            if let Err(e) = self.0.set_u8(Self::KEY, count) {
+                log::warn!("can't save the reboot count: {e}");
+            }
+        }
+    }
+}
+
+pub fn run() {
+    let nvs = EspDefaultNvsPartition::take().expect("nvs");
+    let reboots = Reboots(EspNvs::new(nvs.clone(), "k32s", true).expect("nvs"));
+    let mut count = reboots.count();
+    let problem = (count >= QUICK_REBOOTS).then(|| format!("safe mode: crashed {count} times in a row, so no workloads run"));
+    if let Some(problem) = &problem {
+        log::error!("{problem}");
+    }
+    workload::init();
+
+    let server = Address::default();
+    let board = Board::new(Partition::find(c"blobs").expect("blobs partition"), server.clone());
+    let capacity = Capacity { cpu: 1000, memory: WORKLOAD_RAM, flash: board.flash_capacity(), slots: SLOTS as u32 };
+    let status = NodeStatus {
+        node: node_id(),
+        chip: "esp32".into(),
+        boot: unsafe { sys::esp_random() },
+        uptime_ms: 0,
+        capacity,
+        allow_trusted: false,
+        problem: None,
+        stored: None,
+        workloads: vec![],
+    };
+    log::info!("k32s agent ready, node {}", status.node);
+    let node = Arc::new(Mutex::new(Node::new(board, problem)));
+    let theirs = node.clone();
+    workload::spawn_on(Core::Core0, c"network", 16384, move || talk(theirs, status, server, nvs));
+
+    let mut stable_since = 0;
+    loop {
+        node.lock().unwrap().tick(now_us() / 1000);
+        if count > 0 && now_us() - stable_since > HEALTHY_US {
+            let safe = count >= QUICK_REBOOTS;
+            let next = if safe { QUICK_REBOOTS - 1 } else { 0 };
+            reboots.save(count, next);
+            (count, stable_since) = (next, now_us());
+            if safe {
+                log::info!("leaving safe mode after a stable minute");
+                node.lock().unwrap().resume();
+            }
+        }
+        thread::sleep(TICK);
+    }
+}
+
+fn talk(node: Arc<Mutex<Node<Board>>>, mut status: NodeStatus, server: Address, nvs: EspDefaultNvsPartition) {
+    let Some(config) = read_config() else {
+        loop {
+            log::error!("this node has no Wi-Fi settings: run `k32s node flash`");
+            thread::sleep(Duration::from_secs(30));
+        }
+    };
+    status.allow_trusted = config.allow_trusted;
+    let mut network = Network::new(&config, nvs);
+    let (mut connected, mut missed) = (false, 0);
+    loop {
+        if let Err(e) = network.ensure_up() {
+            log::warn!("{e}");
+            thread::sleep(RETRY);
+            continue;
+        }
+        let known = server.lock().unwrap().clone();
+        let Some(address) = known.or_else(|| network.find_server(&config)) else {
+            log::warn!("no k32s server found on this network");
+            thread::sleep(RETRY);
+            continue;
+        };
+        *server.lock().unwrap() = Some(address.clone());
+
+        let now = now_us() / 1000;
+        status.uptime_ms = now;
+        {
+            let mut node = node.lock().unwrap();
+            status.workloads = node.status(now);
+            status.problem = node.problem();
+            status.stored = Some(node.runtime.stored());
+        }
+        let wait = match Link::new(&address).poll(&status) {
+            Ok(desired) => {
+                let mut node = node.lock().unwrap();
+                node.delivered(&status.workloads);
+                node.apply(desired.workloads);
+                if !connected {
+                    log::info!("connected to {address}");
+                }
+                (connected, missed) = (true, 0);
+                desired.poll_ms as u64
+            }
+            Err(e) => {
+                log::warn!("no answer from {address}: {e}");
+                connected = false;
+                missed += 1;
+                if missed == MISSED_POLLS {
+                    *server.lock().unwrap() = None;
+                    missed = 0;
+                }
+                RETRY.as_millis() as u64
+            }
+        };
+        let spent = now_us() / 1000 - now;
+        thread::sleep(Duration::from_millis(wait.saturating_sub(spent)));
+    }
+}
+
+#[cfg(feature = "usblink")]
+fn read_config() -> Option<NodeConfig> {
+    Some(NodeConfig::default())
+}
+
+#[cfg(not(feature = "usblink"))]
+fn read_config() -> Option<NodeConfig> {
+    use blobstore::Flash;
+    let mut partition = Partition::find(c"config")?;
+    let mut data = vec![0; NodeConfig::FLASH_LEN];
+    partition.read(0, &mut data).ok()?;
+    let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    serde_json::from_slice(data.get(4..4usize.checked_add(len)?)?).ok()
+}

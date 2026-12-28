@@ -172,7 +172,7 @@ impl Planted {
 fn run_for(workload: &mut Native, host: &mut impl Host, time: Duration) -> Option<End> {
     let started = Instant::now();
     while started.elapsed() < time {
-        if let Some(end) = workload::step(workload, host) {
+        if let Some(end) = workload::step(workload, host).end() {
             return Some(end);
         }
     }

@@ -1,0 +1,9 @@
+kind: Service
+name: blinky
+image: target/xtensa-esp32-none-elf/release/blinky
+resources:
+  requests: { cpu: 10m }
+  limits: { cpu: 100m, memory: 32Ki }
+grants:
+  gpio: [12]
+arg: 12

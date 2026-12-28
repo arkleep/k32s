@@ -4,17 +4,16 @@ mod mmu;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use loader::{Kind, Layout, Plan, Window, FLASH_PAGE};
+use loader::{Kind, Layout, Plan, FLASH_PAGE};
 
 use crate::{Args, Error, Exit, Fault, Sandbox};
 use context::*;
 use mmu::*;
 
-const CODE: u32 = 0x4040_0000;
-const RODATA: u32 = 0x3F40_0000;
-const RAM: u32 = 0x3FA0_0000;
-const CODE_PAGES: u32 = 64;
-const MIN_STACK: u32 = 2048;
+const CODE: u32 = loader::ESP32.code.start;
+const RODATA: u32 = loader::ESP32.rodata.start;
+const RAM: u32 = loader::ESP32.data.start;
+const CODE_PAGES: u32 = loader::ESP32.code.len / FLASH_PAGE;
 
 const IRAM_PAGE: usize = 8192;
 const EXECUTABLE: u32 = 1;
@@ -125,11 +124,7 @@ impl Esp32 {
 }
 
 impl Sandbox for Esp32 {
-    const LAYOUT: Layout = Layout {
-        code: Window { start: CODE, len: CODE_PAGES * FLASH_PAGE },
-        rodata: Window { start: RODATA, len: 16 * FLASH_PAGE },
-        data: Window { start: RAM, len: 64 * RAM_PAGE },
-    };
+    const LAYOUT: Layout = loader::ESP32;
     const RAM_STEP: u32 = RAM_PAGE;
 
     fn new(elf: &[u8], flash_offset: u32, plan: &Plan, ram: u32) -> Result<Self, Error> {
@@ -138,7 +133,7 @@ impl Sandbox for Esp32 {
             return Err(bad(loader::Error::Misaligned));
         }
         let ram = ram.checked_next_multiple_of(RAM_PAGE).ok_or(Error::NoMemory)?;
-        let stack = plan.stack_top(&Self::LAYOUT, ram, MIN_STACK).map_err(bad)?;
+        let stack = plan.stack_top(&Self::LAYOUT, ram, loader::ESP32_MIN_STACK).map_err(bad)?;
         let slot = Slot::take()?;
         let pages = Pages::alloc(ram / RAM_PAGE)?;
         pages.init(|index, page| {
@@ -204,6 +199,11 @@ impl Sandbox for Esp32 {
             }
             leave(ctx)
         }
+    }
+
+    fn cycles(&self) -> u32 {
+        let ctx = unsafe { &*self.context() };
+        ctx.left.wrapping_sub(ctx.entered)
     }
 
     fn args(&self) -> Args {

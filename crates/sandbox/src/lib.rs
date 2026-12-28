@@ -38,6 +38,7 @@ pub trait Sandbox: Sized {
 
     fn new(elf: &[u8], flash_offset: u32, plan: &Plan, ram: u32) -> Result<Self, Error>;
     fn enter(&mut self) -> Exit;
+    fn cycles(&self) -> u32;
     fn args(&self) -> Args;
     fn set_result(&mut self, value: u32);
 }

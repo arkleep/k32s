@@ -37,6 +37,8 @@ pub struct Context {
     k_ccompare: [u32; 3],
     pub in_user: u32,
     pub exits: u32,
+    pub entered: u32,
+    pub left: u32,
 }
 
 impl Context {
@@ -361,6 +363,7 @@ k32s_enter:
     wur.threadptr a1
     movi    a1, 1
     s32i    a1, a0, {in_user}
+    save_sr ccount, {entered}
     l32r    a2, .Lwindow
     l32r    a3, .Lcache_ctrl1
     l32i    a1, a2, 0
@@ -456,6 +459,7 @@ k32s_gate:
     rsync
     load_sr vecbase, {k_vecbase}
     rsync
+    save_sr ccount, {left}
     save_sr misc0, {vector}
     save_sr misc1, {ps}
     save_sr misc2, 0
@@ -631,5 +635,7 @@ k32s_reborn:
     vector = const offset_of!(Context, vector),
     in_user = const offset_of!(Context, in_user),
     exits = const offset_of!(Context, exits),
+    entered = const offset_of!(Context, entered),
+    left = const offset_of!(Context, left),
     stuck = const VECTOR_STUCK,
 );

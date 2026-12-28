@@ -1,6 +1,17 @@
+#[cfg(not(feature = "selftest"))]
+mod agent;
+#[cfg(not(feature = "selftest"))]
+mod flash;
+#[cfg(not(any(feature = "selftest", feature = "usblink")))]
+#[path = "wifi.rs"]
+mod network;
+#[cfg(all(feature = "usblink", not(feature = "selftest")))]
+#[path = "usblink.rs"]
+mod network;
+#[cfg(not(feature = "selftest"))]
+mod runtime;
 #[cfg(feature = "selftest")]
 mod selftest;
-#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 mod workload;
 
 fn main() {
@@ -12,8 +23,5 @@ fn main() {
         selftest::run();
     }
     #[cfg(not(feature = "selftest"))]
-    {
-        workload::init();
-        log::info!("k32s agent ready");
-    }
+    agent::run();
 }

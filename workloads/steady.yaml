@@ -1,0 +1,6 @@
+kind: Service
+name: steady
+image: target/xtensa-esp32-none-elf/release/steady
+resources:
+  requests: { cpu: 300m }
+  limits: { cpu: 500m, memory: 64Ki }

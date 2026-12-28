@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "blinky"
+version = "0.1.0"
+dependencies = [
+ "k32s-sdk",
+]
+
+[[package]]
 name = "k32s-sdk"
 version = "0.1.0"
 

@@ -1,0 +1,4 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["agent", "workloads", "sdk"]
+resolver = "2"

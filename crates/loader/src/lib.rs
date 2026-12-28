@@ -26,6 +26,13 @@ pub struct Layout {
     pub data: Window,
 }
 
+pub const ESP32: Layout = Layout {
+    code: Window { start: 0x4040_0000, len: 64 * FLASH_PAGE },
+    rodata: Window { start: 0x3F40_0000, len: 16 * FLASH_PAGE },
+    data: Window { start: 0x3FA0_0000, len: 0x20_0000 },
+};
+pub const ESP32_MIN_STACK: u32 = 2048;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Truncated,
@@ -198,11 +205,7 @@ fn conflicts(a: &Segment, b: &Segment) -> bool {
 mod tests {
     use super::*;
 
-    const LAYOUT: Layout = Layout {
-        code: Window { start: 0x4040_0000, len: 0x3F_0000 },
-        rodata: Window { start: 0x3F40_0000, len: 0x10_0000 },
-        data: Window { start: 0x3FA0_0000, len: 0x20_0000 },
-    };
+    const LAYOUT: Layout = ESP32;
     const RX: u32 = 5;
     const R: u32 = 4;
     const RW: u32 = 6;
@@ -265,7 +268,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_places() {
-        for vaddr in [0x3FFB_0000, 0x407F_0000, 0x3F50_0000, 0x4000_0000, 0] {
+        for vaddr in [0x3FFB_0000, 0x4080_0000, 0x3F50_0000, 0x4000_0000, 0] {
             assert_eq!(fails(&[CODE, (vaddr, 0x400, 0x20, 0x20, R)]), Error::OutsideWindow, "{vaddr:x}");
         }
         assert_eq!(fails(&[CODE, (0x3FBF_FFF0, 0x400, 0x10, 0x20, RW)]), Error::OutsideWindow);

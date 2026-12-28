@@ -43,7 +43,7 @@ k32s_syscall_log:
 );
 
 extern "C" {
-    fn k32s_syscall(number: u32, argument: u32) -> u32;
+    fn k32s_syscall(number: u32, first: u32, second: u32) -> u32;
     fn k32s_syscall_log(words: *const u32, len: u32) -> u32;
 }
 
@@ -60,17 +60,34 @@ macro_rules! main {
 
 pub fn exit(code: u32) -> ! {
     loop {
-        unsafe { k32s_syscall(0, code) };
+        unsafe { k32s_syscall(0, code, 0) };
     }
 }
 pub fn sleep_ms(ms: u32) {
-    unsafe { k32s_syscall(2, ms) };
+    unsafe { k32s_syscall(2, ms, 0) };
 }
 pub fn uptime_ms() -> u32 {
-    unsafe { k32s_syscall(3, 0) }
+    unsafe { k32s_syscall(3, 0, 0) }
 }
 pub fn arg() -> u32 {
-    unsafe { k32s_syscall(4, 0) }
+    unsafe { k32s_syscall(4, 0, 0) }
+}
+
+pub struct Pin(u32);
+
+impl Pin {
+    pub fn output(number: u32) -> Option<Pin> {
+        (unsafe { k32s_syscall(5, number, 1) } == 0).then_some(Pin(number))
+    }
+    pub fn input(number: u32) -> Option<Pin> {
+        (unsafe { k32s_syscall(5, number, 0) } == 0).then_some(Pin(number))
+    }
+    pub fn set(&mut self, high: bool) {
+        unsafe { k32s_syscall(6, self.0, high as u32) };
+    }
+    pub fn is_high(&self) -> bool {
+        unsafe { k32s_syscall(7, self.0, 0) == 1 }
+    }
 }
 
 pub struct Log;

@@ -1,0 +1,332 @@
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, Thread};
+use std::time::Duration;
+
+use blobstore::{Blob, Digest, Store};
+use esp_idf_svc::hal::cpu::Core;
+use esp_idf_svc::sys;
+use node::{Band, Image, Link, LogBuffer, Outcome, Runtime, Throttle};
+use proto::{Stored, WorkloadSpec};
+use sandbox::{Fault, Sandbox};
+
+use crate::flash::Partition;
+use crate::workload::{self, now_us, End, Host, Step, REFUSED};
+
+pub const SLOTS: usize = 6;
+const GUARANTEED_PRIORITY: u32 = 5;
+const BURST_PRIORITY: u32 = 4;
+const LONGEST_OVERHEAD_US: u64 = 100;
+
+pub type Address = Arc<Mutex<Option<String>>>;
+type SharedStore = Arc<Mutex<Store<Partition>>>;
+
+struct Job {
+    spec: WorkloadSpec,
+    blob: Blob,
+    log: Arc<Mutex<LogBuffer>>,
+    shared: Arc<Shared>,
+    started: Sender<Result<(), String>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    stop: AtomicBool,
+    cpu_us: AtomicU32,
+    outcome: Mutex<Option<Outcome>>,
+}
+
+pub struct Run {
+    shared: Arc<Shared>,
+    worker: usize,
+    blob: Blob,
+    cpu: Cell<(u32, u64)>,
+}
+
+struct Worker {
+    jobs: Sender<Job>,
+    thread: Thread,
+    busy: bool,
+}
+
+#[derive(Default)]
+struct Pulls {
+    keep: Vec<Digest>,
+    busy: Option<Digest>,
+    failed: HashMap<Digest, String>,
+}
+
+pub struct Board {
+    store: SharedStore,
+    workers: Vec<Worker>,
+    pulls: Arc<Mutex<Pulls>>,
+    puller: Sender<(Digest, u32)>,
+}
+
+impl Board {
+    pub fn new(partition: Partition, server: Address) -> Self {
+        let store = Arc::new(Mutex::new(Store::open(partition).expect("read the blob store")));
+        let workers = (0..SLOTS).map(|_| {
+            let (jobs, inbox) = channel();
+            let handle = workload::spawn(c"workload", move || work(partition, inbox));
+            Worker { jobs, thread: handle.thread().clone(), busy: false }
+        });
+        let workers = workers.collect();
+        let pulls: Arc<Mutex<Pulls>> = Arc::default();
+        let (puller, inbox) = channel();
+        let (their_store, their_pulls) = (store.clone(), pulls.clone());
+        workload::spawn_on(Core::Core0, c"pull", 10240, move || pull_all(their_store, their_pulls, server, inbox));
+        Board { store, workers, pulls, puller }
+    }
+
+    pub fn flash_capacity(&self) -> u32 {
+        self.store.lock().unwrap().capacity()
+    }
+
+    pub fn stored(&self) -> Stored {
+        let keep = self.pulls.lock().unwrap().keep.clone();
+        let store = self.store.lock().unwrap();
+        let images = store.blobs().iter().filter(|b| keep.contains(&b.digest)).map(|b| blobstore::to_hex(&b.digest)).collect();
+        Stored { images, largest_gap: store.largest_gap(&keep) }
+    }
+}
+
+impl Runtime for Board {
+    type Run = Run;
+
+    fn keep(&mut self, images: Vec<String>) {
+        self.pulls.lock().unwrap().keep = images.iter().filter_map(|i| blobstore::from_hex(i)).collect();
+    }
+
+    fn image(&mut self, spec: &WorkloadSpec) -> Image {
+        let Some(digest) = blobstore::from_hex(&spec.image) else { return Image::Failed("bad image name".into()) };
+        let stored = self.store.lock().unwrap().find(&digest).is_some();
+        let mut pulls = self.pulls.lock().unwrap();
+        if let Some(reason) = pulls.failed.remove(&digest) {
+            return Image::Failed(reason);
+        }
+        if stored {
+            return Image::Ready;
+        }
+        if pulls.busy.is_some() {
+            return Image::Pulling;
+        }
+        pulls.busy = Some(digest);
+        self.puller.send((digest, spec.size)).expect("puller is gone");
+        Image::Pulling
+    }
+
+    fn start(&mut self, spec: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>) -> Result<Run, String> {
+        let index = self.workers.iter().position(|w| !w.busy).ok_or("all workload slots are in use")?;
+        let digest = blobstore::from_hex(&spec.image).ok_or("bad image name")?;
+        let blob = self.store.lock().unwrap().hold(&digest).ok_or("the image is gone")?;
+        let shared: Arc<Shared> = Arc::default();
+        let (started, answer) = channel();
+        let job = Job { spec: spec.clone(), blob, log, shared: shared.clone(), started };
+        self.workers[index].jobs.send(job).expect("worker is gone");
+        match answer.recv().expect("worker is gone") {
+            Ok(()) => {
+                self.workers[index].busy = true;
+                Ok(Run { shared, worker: index, blob, cpu: Cell::default() })
+            }
+            Err(reason) => {
+                self.store.lock().unwrap().release(&blob);
+                Err(reason)
+            }
+        }
+    }
+
+    fn outcome(&mut self, run: &mut Run) -> Option<Outcome> {
+        let outcome = run.shared.outcome.lock().unwrap().take()?;
+        self.workers[run.worker].busy = false;
+        self.store.lock().unwrap().release(&run.blob);
+        Some(outcome)
+    }
+
+    fn stop(&mut self, run: &mut Run) {
+        run.shared.stop.store(true, Relaxed);
+        self.workers[run.worker].thread.unpark();
+    }
+
+    fn cpu_us(&self, run: &Run) -> u64 {
+        let (last, total) = run.cpu.get();
+        let now = run.shared.cpu_us.load(Relaxed);
+        let total = total + now.wrapping_sub(last) as u64;
+        run.cpu.set((now, total));
+        total
+    }
+}
+
+fn work(partition: Partition, inbox: Receiver<Job>) {
+    for job in inbox {
+        let shared = job.shared.clone();
+        let outcome = execute(partition, job);
+        set_priority(GUARANTEED_PRIORITY);
+        if let Some(outcome) = outcome {
+            *shared.outcome.lock().unwrap() = Some(outcome);
+        }
+    }
+}
+
+fn set_priority(priority: u32) {
+    unsafe { sys::vTaskPrioritySet(core::ptr::null_mut(), priority) };
+}
+
+fn execute(partition: Partition, job: Job) -> Option<Outcome> {
+    let Job { spec, blob, log, shared, started } = job;
+    let loaded = partition.map(blob.offset, blob.size).map_err(|e| e.to_string()).and_then(|elf| {
+        workload::load(&elf, partition.address() + blob.offset, spec.memory).map_err(|e| format!("can't start: {e:?}"))
+    });
+    let mut native = match loaded {
+        Ok(native) => native,
+        Err(reason) => {
+            let _ = started.send(Err(reason));
+            return None;
+        }
+    };
+    let _ = started.send(Ok(()));
+    let mut host = Granted { log, arg: spec.arg, granted: &spec.gpio, output: 0 };
+    let mut throttle = Throttle::new(spec.cpu_request, spec.cpu_limit, now_us());
+    let mut current = GUARANTEED_PRIORITY;
+    let mut paused_until = 0;
+    let ticks_per_us = unsafe { sys::esp_rom_get_cpu_ticks_per_us() };
+    let mut charged_to = now_us();
+    loop {
+        while !shared.stop.load(Relaxed) && now_us() < paused_until {
+            thread::park_timeout(Duration::from_micros(paused_until.saturating_sub(now_us()).max(1000)));
+            charged_to = now_us();
+        }
+        if shared.stop.load(Relaxed) {
+            return Some(Outcome::Crashed("stopped".into()));
+        }
+        let step = workload::step(&mut native, &mut host);
+        let left = now_us();
+        let ran = (native.cycles() / ticks_per_us) as u64;
+        let spent = ran + (left - charged_to).saturating_sub(ran).min(LONGEST_OVERHEAD_US);
+        charged_to = left;
+        shared.cpu_us.fetch_add(spent as u32, Relaxed);
+        match step {
+            Step::Continue => {}
+            Step::Sleep(ms) => paused_until = left + ms as u64 * 1000,
+            Step::End(end) => return Some(describe(end)),
+        }
+        let priority = match throttle.charge(left, spent) {
+            Band::Guaranteed => GUARANTEED_PRIORITY,
+            Band::Burst => BURST_PRIORITY,
+            Band::Paused { until_us } => {
+                paused_until = paused_until.max(until_us);
+                current
+            }
+        };
+        if priority != current {
+            set_priority(priority);
+            current = priority;
+        }
+    }
+}
+
+fn describe(end: End) -> Outcome {
+    let Fault { cause, pc, addr } = match end {
+        End::Exited(code) => return Outcome::Exited(code),
+        End::Stuck => return Outcome::Crashed("blocked core 1 with interrupts off".into()),
+        End::Fault(fault) => fault,
+    };
+    let what = match cause {
+        0 => "illegal instruction".into(),
+        2 | 20 => format!("jumped to {addr:#x}, which it can't run"),
+        6 => "divided by zero".into(),
+        9 => format!("unaligned access to {addr:#x}"),
+        28 => format!("read from {addr:#x}, which it can't access"),
+        29 => format!("wrote to {addr:#x}, which it can't access"),
+        u32::MAX => "debug instruction or bad jump".into(),
+        _ => format!("CPU exception {cause}, address {addr:#x}"),
+    };
+    Outcome::Crashed(format!("crashed at {pc:#x}: {what}"))
+}
+
+struct Granted<'a> {
+    log: Arc<Mutex<LogBuffer>>,
+    arg: u32,
+    granted: &'a [u8],
+    output: u64,
+}
+impl Granted<'_> {
+    fn allowed(&self, pin: u32) -> bool {
+        self.granted.iter().any(|g| *g as u32 == pin)
+    }
+}
+impl Host for Granted<'_> {
+    fn log(&mut self, text: &[u8]) {
+        self.log.lock().unwrap().push(text);
+    }
+    fn arg(&self) -> u32 {
+        self.arg
+    }
+    fn pin_mode(&mut self, pin: u32, output: bool) -> u32 {
+        if !self.allowed(pin) || output && proto::esp32_pin_input_only(pin as u8) {
+            return REFUSED;
+        }
+        let mode = if output { sys::gpio_mode_t_GPIO_MODE_INPUT_OUTPUT } else { sys::gpio_mode_t_GPIO_MODE_INPUT };
+        let failed = unsafe { sys::gpio_reset_pin(pin as i32) != 0 || sys::gpio_set_direction(pin as i32, mode) != 0 };
+        self.output = self.output & !(1 << pin) | (output as u64) << pin;
+        if failed { REFUSED } else { 0 }
+    }
+    fn pin_set(&mut self, pin: u32, high: bool) -> u32 {
+        if !self.allowed(pin) || self.output & 1 << pin == 0 {
+            return REFUSED;
+        }
+        unsafe { sys::gpio_set_level(pin as i32, high as u32) as u32 }
+    }
+    fn pin_get(&mut self, pin: u32) -> u32 {
+        if !self.allowed(pin) {
+            return REFUSED;
+        }
+        unsafe { sys::gpio_get_level(pin as i32) as u32 }
+    }
+}
+impl Drop for Granted<'_> {
+    fn drop(&mut self) {
+        for pin in self.granted {
+            unsafe { sys::gpio_reset_pin(*pin as i32) };
+        }
+    }
+}
+
+fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox: Receiver<(Digest, u32)>) {
+    for (digest, size) in inbox {
+        let started = now_us();
+        let result = pull(&store, &pulls, &server, digest, size);
+        let mut pulls = pulls.lock().unwrap();
+        pulls.busy = None;
+        match result {
+            Ok(()) => log::info!("pulled {} KB in {} ms", size.div_ceil(1024), (now_us() - started) / 1000),
+            Err(reason) => drop(pulls.failed.insert(digest, format!("can't download the image: {reason}"))),
+        }
+    }
+}
+
+fn pull(store: &SharedStore, pulls: &Mutex<Pulls>, server: &Address, digest: Digest, size: u32) -> Result<(), String> {
+    let address = server.lock().unwrap().clone().ok_or("no server")?;
+    let mut upload = loop {
+        let mut store = store.lock().unwrap();
+        if store.find(&digest).is_some() {
+            return Ok(());
+        }
+        match store.begin(digest, size) {
+            Ok(upload) => break upload,
+            Err(blobstore::Error::NoSpace) => {}
+            Err(e) => return Err(format!("{e:?}")),
+        }
+        let keep = pulls.lock().unwrap().keep.clone();
+        let unused = store.blobs().iter().find(|b| !keep.contains(&b.digest)).copied();
+        let unused = unused.ok_or_else(|| format!("no free gap of {} KB in flash", size.div_ceil(1024)))?;
+        store.remove(&unused.digest).map_err(|e| e.to_string())?;
+    };
+    Link::new(&address).download(&blobstore::to_hex(&digest), |part| {
+        store.lock().unwrap().write(&mut upload, part).map_err(|e| format!("{e:?}"))
+    })?;
+    store.lock().unwrap().commit(upload).map(drop).map_err(|e| format!("{e:?}"))
+}
