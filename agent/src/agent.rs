@@ -11,6 +11,7 @@ use proto::{Capacity, NodeConfig, NodeStatus};
 use crate::flash::Partition;
 use crate::network::Network;
 use crate::runtime::{Address, Board, SLOTS};
+use crate::trusted;
 use crate::workload::{self, now_us};
 
 const TICK: Duration = Duration::from_millis(50);
@@ -30,14 +31,7 @@ struct Reboots(EspDefaultNvs);
 impl Reboots {
     const KEY: &'static str = "reboots";
 
-    fn count(&self) -> u8 {
-        let crashes = [
-            sys::esp_reset_reason_t_ESP_RST_PANIC,
-            sys::esp_reset_reason_t_ESP_RST_INT_WDT,
-            sys::esp_reset_reason_t_ESP_RST_TASK_WDT,
-            sys::esp_reset_reason_t_ESP_RST_WDT,
-        ];
-        let crashed = crashes.contains(&unsafe { sys::esp_reset_reason() });
+    fn count(&self, crashed: bool) -> u8 {
         let before = self.0.get_u8(Self::KEY).ok().flatten().unwrap_or(0);
         let count = if crashed { before.saturating_add(1) } else { 0 };
         self.save(before, count);
@@ -55,7 +49,8 @@ impl Reboots {
 pub fn run() {
     let nvs = EspDefaultNvsPartition::take().expect("nvs");
     let reboots = Reboots(EspNvs::new(nvs.clone(), "k32s", true).expect("nvs"));
-    let mut count = reboots.count();
+    let last = trusted::last_run();
+    let mut count = reboots.count(trusted::crashed() && last.is_none());
     let problem = (count >= QUICK_REBOOTS).then(|| format!("safe mode: crashed {count} times in a row, so no workloads run"));
     if let Some(problem) = &problem {
         log::error!("{problem}");
@@ -63,15 +58,19 @@ pub fn run() {
     workload::init();
 
     let server = Address::default();
-    let board = Board::new(Partition::find(c"blobs").expect("blobs partition"), server.clone());
-    let capacity = Capacity { cpu: 1000, memory: WORKLOAD_RAM, flash: board.flash_capacity(), slots: SLOTS as u32 };
+    let config = read_config();
+    let allow_trusted = config.as_ref().is_some_and(|c| c.allow_trusted);
+    let blobs = Partition::find(c"blobs").expect("blobs partition");
+    let board = Board::new(blobs, server.clone(), allow_trusted, last);
+    let capacity = Capacity { sram: None, cpu: 1000, memory: WORKLOAD_RAM, flash: board.flash_capacity(), slots: SLOTS as u32 };
     let status = NodeStatus {
         node: node_id(),
         chip: "esp32".into(),
         boot: unsafe { sys::esp_random() },
         uptime_ms: 0,
         capacity,
-        allow_trusted: false,
+        allow_trusted,
+        agent: Some(trusted::agent_id()),
         problem: None,
         stored: None,
         workloads: vec![],
@@ -79,7 +78,7 @@ pub fn run() {
     log::info!("k32s agent ready, node {}", status.node);
     let node = Arc::new(Mutex::new(Node::new(board, problem)));
     let theirs = node.clone();
-    workload::spawn_on(Core::Core0, c"network", 16384, move || talk(theirs, status, server, nvs));
+    workload::spawn_on(Core::Core0, workload::AGENT_PRIORITY, c"network", 16384, move || talk(theirs, status, config, server, nvs));
 
     let mut stable_since = 0;
     loop {
@@ -98,14 +97,13 @@ pub fn run() {
     }
 }
 
-fn talk(node: Arc<Mutex<Node<Board>>>, mut status: NodeStatus, server: Address, nvs: EspDefaultNvsPartition) {
-    let Some(config) = read_config() else {
+fn talk(node: Arc<Mutex<Node<Board>>>, mut status: NodeStatus, config: Option<NodeConfig>, server: Address, nvs: EspDefaultNvsPartition) {
+    let Some(config) = config else {
         loop {
             log::error!("this node has no Wi-Fi settings: run `k32s node flash`");
             thread::sleep(Duration::from_secs(30));
         }
     };
-    status.allow_trusted = config.allow_trusted;
     let mut network = Network::new(&config, nvs);
     let (mut connected, mut missed) = (false, 0);
     loop {
@@ -128,18 +126,21 @@ fn talk(node: Arc<Mutex<Node<Board>>>, mut status: NodeStatus, server: Address, 
             let mut node = node.lock().unwrap();
             status.workloads = node.status(now);
             status.problem = node.problem();
+            status.capacity.sram = Some(trusted::available_sram());
             status.stored = Some(node.runtime.stored());
         }
-        let wait = match Link::new(&address).poll(&status) {
+        match Link::new(&address).poll(&status) {
             Ok(desired) => {
-                let mut node = node.lock().unwrap();
-                node.delivered(&status.workloads);
-                node.apply(desired.workloads);
+                {
+                    let mut node = node.lock().unwrap();
+                    node.delivered(&status.workloads);
+                    node.apply(desired.workloads);
+                }
                 if !connected {
                     log::info!("connected to {address}");
                 }
                 (connected, missed) = (true, 0);
-                desired.poll_ms as u64
+                sleep_until_news(&node, now + desired.poll_ms as u64);
             }
             Err(e) => {
                 log::warn!("no answer from {address}: {e}");
@@ -149,11 +150,16 @@ fn talk(node: Arc<Mutex<Node<Board>>>, mut status: NodeStatus, server: Address, 
                     *server.lock().unwrap() = None;
                     missed = 0;
                 }
-                RETRY.as_millis() as u64
+                thread::sleep(RETRY);
             }
-        };
-        let spent = now_us() / 1000 - now;
-        thread::sleep(Duration::from_millis(wait.saturating_sub(spent)));
+        }
+    }
+}
+
+fn sleep_until_news(node: &Mutex<Node<Board>>, until_ms: u64) {
+    const STEP: Duration = Duration::from_millis(100);
+    while now_us() / 1000 < until_ms && !node.lock().unwrap().has_news() {
+        thread::sleep(STEP);
     }
 }
 

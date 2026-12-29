@@ -16,11 +16,27 @@ pub enum Image {
     Failed(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tries {
+    pub restarts: u32,
+    pub failures: u32,
+}
+
+pub struct Past {
+    pub tries: Tries,
+    pub ran_ms: u64,
+    pub outcome: Outcome,
+    pub log: String,
+}
+
 pub trait Runtime {
     type Run;
     fn keep(&mut self, images: Vec<String>);
     fn image(&mut self, spec: &WorkloadSpec) -> Image;
-    fn start(&mut self, spec: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>) -> Result<Self::Run, String>;
+    fn recall(&mut self, _spec: &WorkloadSpec) -> Option<Past> {
+        None
+    }
+    fn start(&mut self, spec: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>, tries: Tries) -> Result<Self::Run, String>;
     fn outcome(&mut self, run: &mut Self::Run) -> Option<Outcome>;
     fn stop(&mut self, run: &mut Self::Run);
     fn cpu_us(&self, run: &Self::Run) -> u64;
@@ -36,8 +52,9 @@ struct Item<Run> {
     spec: WorkloadSpec,
     state: State<Run>,
     reason: String,
-    restarts: u32,
-    failures: u32,
+    tries: Tries,
+    fresh: bool,
+    untold: bool,
     leaving: bool,
     log: Arc<Mutex<LogBuffer>>,
 }
@@ -78,8 +95,9 @@ impl<R: Runtime> Node<R> {
                     spec,
                     state: State::Waiting { until: 0, phase: Phase::Pending },
                     reason: String::new(),
-                    restarts: 0,
-                    failures: 0,
+                    tries: Tries::default(),
+                    fresh: true,
+                    untold: false,
                     leaving: false,
                     log: Arc::default(),
                 });
@@ -102,12 +120,20 @@ impl<R: Runtime> Node<R> {
             return;
         }
         for item in &mut self.items {
+            if core::mem::take(&mut item.fresh) {
+                if let Some(past) = self.runtime.recall(&item.spec) {
+                    item.tries = past.tries;
+                    item.log.lock().unwrap().push(past.log.as_bytes());
+                    item.ended(past.outcome, past.ran_ms, now);
+                    item.untold = true;
+                }
+            }
             let State::Waiting { until, phase } = &mut item.state else { continue };
             if let Some(paused) = &self.paused {
                 item.reason = paused.clone();
                 continue;
             }
-            if now < *until {
+            if now < *until || item.untold {
                 continue;
             }
             let failed = match self.runtime.image(&item.spec) {
@@ -116,7 +142,7 @@ impl<R: Runtime> Node<R> {
                     continue;
                 }
                 Image::Failed(reason) => reason,
-                Image::Ready => match self.runtime.start(&item.spec, item.log.clone()) {
+                Image::Ready => match self.runtime.start(&item.spec, item.log.clone(), item.tries) {
                     Ok(run) => {
                         item.state = State::Running { run, since: now, sampled: (now, 0) };
                         continue;
@@ -149,7 +175,7 @@ impl<R: Runtime> Node<R> {
                 uid: item.spec.uid,
                 phase,
                 reason: item.reason.clone(),
-                restarts: item.restarts,
+                restarts: item.tries.restarts,
                 cpu,
                 log: item.log.lock().unwrap().chunk(),
             });
@@ -157,7 +183,14 @@ impl<R: Runtime> Node<R> {
         out
     }
 
+    pub fn has_news(&self) -> bool {
+        self.items.iter().any(|i| i.untold)
+    }
+
     pub fn delivered(&mut self, statuses: &[WorkloadStatus]) {
+        for item in &mut self.items {
+            item.untold &= !statuses.iter().any(|s| s.uid == item.spec.uid && s.reason == item.reason);
+        }
         for (status, log) in statuses.iter().filter_map(|s| Some((s, s.log.as_ref()?))) {
             if let Some(item) = self.items.iter().find(|i| !i.leaving && i.spec.uid == status.uid) {
                 item.log.lock().unwrap().acknowledge(log);
@@ -183,15 +216,15 @@ impl<Run> Item<Run> {
             return;
         }
         if ran >= STABLE_MS {
-            self.failures = 0;
+            self.tries.failures = 0;
         }
-        self.restarts += 1;
+        self.tries.restarts += 1;
         self.wait(now);
     }
 
     fn wait(&mut self, now: u64) {
-        self.state = State::Waiting { until: now + delay_ms(self.failures), phase: Phase::Backoff };
-        self.failures += 1;
+        self.state = State::Waiting { until: now + delay_ms(self.tries.failures), phase: Phase::Backoff };
+        self.tries.failures += 1;
     }
 }
 
@@ -205,6 +238,7 @@ mod tests {
         ready: bool,
         starts: u32,
         next: Option<Outcome>,
+        past: Option<Past>,
         stopping: bool,
         slow_stop: bool,
         full: bool,
@@ -213,9 +247,16 @@ mod tests {
         type Run = ();
         fn keep(&mut self, _: Vec<String>) {}
         fn image(&mut self, _: &WorkloadSpec) -> Image {
-            if self.ready { Image::Ready } else { Image::Pulling }
+            if self.ready {
+                Image::Ready
+            } else {
+                Image::Pulling
+            }
         }
-        fn start(&mut self, _: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>) -> Result<(), String> {
+        fn recall(&mut self, _: &WorkloadSpec) -> Option<Past> {
+            self.past.take()
+        }
+        fn start(&mut self, _: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>, _: Tries) -> Result<(), String> {
             if self.full {
                 return Err("no memory".into());
             }
@@ -248,6 +289,7 @@ mod tests {
             cpu_request: 0,
             cpu_limit: 1000,
             memory: 32768,
+            sram: 0,
             gpio: vec![],
             arg: 0,
         }
@@ -366,6 +408,67 @@ mod tests {
         node.tick(2);
         assert_eq!((node.runtime.starts, node.items.len()), (2, 1));
         assert_eq!(node.items[0].spec, new);
+    }
+
+    #[test]
+    fn continues_after_a_crash_that_rebooted_the_node() {
+        let past = |outcome| Some(Past { tries: Tries { restarts: 3, failures: 2 }, ran_ms: 5000, outcome, log: "bye\n".into() });
+        let start = |restart, outcome| {
+            let mut node = Node::new(Fake { ready: true, past: past(outcome), ..Default::default() }, None);
+            node.apply(vec![spec(1, restart)]);
+            node.tick(0);
+            node
+        };
+        let mut node = start(Restart::Always, Outcome::Crashed("null pointer".into()));
+        let status = node.status(0).remove(0);
+        assert_eq!((status.phase, status.reason.as_str(), status.restarts), (Phase::Backoff, "null pointer", 4));
+        assert_eq!(status.log.unwrap().text, "bye\n");
+        node.tick(4000);
+        assert_eq!((node.runtime.starts, node.has_news()), (0, true));
+        let sent = node.status(4000);
+        node.delivered(&sent);
+        assert!(!node.has_news());
+        node.tick(3999);
+        assert_eq!(node.runtime.starts, 0);
+        node.tick(4000);
+        assert_eq!((node.runtime.starts, phase(&mut node)), (1, Phase::Running));
+        assert_eq!(phase(&mut start(Restart::OnFailure, Outcome::Exited(0))), Phase::Succeeded);
+    }
+
+    #[test]
+    fn trusted_jobs_finish_only_after_the_teardown_reboot() {
+        use crate::recovery::{completion, START_FAILED};
+        let restart = Restart::Never;
+        assert!(completion(restart, false, 0).is_none());
+        assert!(completion(restart, true, 1).is_none());
+        assert!(completion(Restart::Always, true, 0).is_none());
+        let completed = completion(restart, true, 0).unwrap();
+        assert_eq!(completed.outcome(false, false, ""), None);
+        for (result, expected) in [(completed, Phase::Succeeded), (START_FAILED, Phase::Failed)] {
+            let past = Past { tries: Tries::default(), ran_ms: 10, outcome: result.outcome(true, false, "").unwrap(), log: String::new() };
+            let mut board = Node::new(Fake { ready: true, past: Some(past), ..Default::default() }, None);
+            board.apply(vec![WorkloadSpec { mode: Mode::Trusted, ..spec(1, restart) }]);
+            board.tick(0);
+            assert_eq!(phase(&mut board), expected);
+            assert_eq!(board.runtime.starts, 0);
+        }
+    }
+
+    #[test]
+    fn restores_only_the_same_trusted_description() {
+        use crate::recovery::{fingerprint, recall};
+        let original = WorkloadSpec { mode: Mode::Trusted, ..spec(7, Restart::Never) };
+        let past = Past { tries: Tries::default(), ran_ms: 10, outcome: Outcome::Exited(0), log: "private".into() };
+        let mut last = Some((fingerprint(&original), past));
+        for other in [
+            spec(7, Restart::Never),
+            WorkloadSpec { memory: 65536, ..original.clone() },
+            WorkloadSpec { image: "new".into(), ..original.clone() },
+        ] {
+            assert!(recall(&other, &mut last).is_none());
+        }
+        assert_eq!(recall(&original, &mut last).unwrap().log, "private");
+        assert!(recall(&original, &mut last).is_none());
     }
 
     #[test]

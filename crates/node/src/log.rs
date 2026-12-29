@@ -1,5 +1,6 @@
 use proto::LogChunk;
 
+pub const CRASH_TAIL: usize = 2048;
 const CAPACITY: usize = 4096;
 
 #[derive(Default)]
@@ -7,6 +8,7 @@ pub struct LogBuffer {
     from: u64,
     text: String,
     partial: Vec<u8>,
+    mirror: Option<fn(&[u8])>,
 }
 
 impl LogBuffer {
@@ -34,6 +36,22 @@ impl LogBuffer {
         if self.text.len() > CAPACITY {
             self.drop_front(self.text.len() - CAPACITY);
         }
+        self.sync_tail();
+    }
+
+    pub fn mirror(&mut self, write: fn(&[u8])) {
+        self.mirror = Some(write);
+        self.sync_tail();
+    }
+
+    fn sync_tail(&self) {
+        if let Some(write) = self.mirror {
+            let mut start = self.text.len().saturating_sub(CRASH_TAIL);
+            while !self.text.is_char_boundary(start) {
+                start += 1;
+            }
+            write(&self.text.as_bytes()[start..]);
+        }
     }
 
     fn drop_front(&mut self, mut len: usize) {
@@ -52,6 +70,7 @@ impl LogBuffer {
         let end = sent.from + sent.text.len() as u64;
         if end > self.from {
             self.drop_front((end - self.from) as usize);
+            self.sync_tail();
         }
     }
 }
@@ -70,6 +89,25 @@ mod tests {
         assert_eq!(log.chunk(), Some(LogChunk { from: 4, text: "two".into() }));
         log.acknowledge(&log.chunk().unwrap());
         assert_eq!(log.chunk(), None);
+    }
+
+    #[test]
+    fn crash_log_tracks_only_the_pending_tail_across_restarts() {
+        static TAIL: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let mut log = LogBuffer::default();
+        log.push(b"previous");
+        log.acknowledge(&log.chunk().unwrap());
+        log.mirror(|tail| *TAIL.lock().unwrap() = tail.to_vec());
+        log.push(b"new data");
+        assert_eq!(*TAIL.lock().unwrap(), b"new data");
+        let sent = log.chunk().unwrap();
+        log.push(b"more");
+        log.acknowledge(&sent);
+        assert_eq!(*TAIL.lock().unwrap(), b"more");
+        log.push(&[b'x'; 5000]);
+        assert_eq!(*TAIL.lock().unwrap(), vec![b'x'; 2048]);
+        log.acknowledge(&log.chunk().unwrap());
+        assert!(TAIL.lock().unwrap().is_empty());
     }
 
     #[test]

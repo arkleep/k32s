@@ -996,6 +996,7 @@ dependencies = [
 name = "node"
 version = "0.1.0"
 dependencies = [
+ "blobstore",
  "proto",
  "serde_json",
 ]

@@ -5,6 +5,7 @@ edition = "2021"
 
 [features]
 esp32 = []
+esp32s3 = []
 
 [dependencies]
 loader = { path = "../loader" }

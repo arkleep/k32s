@@ -36,6 +36,27 @@ impl Throttle {
     }
 }
 
+pub struct Share {
+    request: u32,
+    credit_us: i64,
+    at_us: u64,
+}
+
+impl Share {
+    const LIMIT_US: i64 = 5000;
+
+    pub fn new(request: u32, now_us: u64) -> Self {
+        Share { request, credit_us: Self::LIMIT_US, at_us: now_us }
+    }
+
+    pub fn owed(&mut self, now_us: u64, spent_us: u64) -> bool {
+        let earned = (now_us - self.at_us) * self.request as u64 / 1000;
+        self.at_us = now_us;
+        self.credit_us = (self.credit_us + earned as i64 - spent_us as i64).clamp(-Self::LIMIT_US, Self::LIMIT_US);
+        self.credit_us > 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +100,25 @@ mod tests {
         let mut t = Throttle::new(0, 100, 0);
         assert_eq!(t.charge(5_000_000, 0), Band::Burst);
         assert_eq!(t.charge(5_010_000, 10_000), Band::Paused { until_us: 5_100_000 });
+    }
+
+    #[test]
+    fn spreads_the_requested_share_over_time() {
+        for (request, busy_when_not_owed) in [(500, false), (200, false), (500, true)] {
+            let mut share = Share::new(request, 0);
+            let (mut owed, mut total, mut longest, mut run) = (true, 0, 0, 0);
+            for tick in 1..=2000u64 {
+                let spent = if owed || busy_when_not_owed { 5000 } else { 0 };
+                run = if owed { run + 1 } else { 0 };
+                longest = longest.max(run);
+                total += if owed { 5000 } else { 0 };
+                owed = share.owed(tick * 5000, spent);
+            }
+            assert!(longest <= 3, "{request}: {longest} ticks in a row");
+            if !busy_when_not_owed {
+                let got = total / 10_000;
+                assert!((request as u64..request as u64 + 20).contains(&got), "{request}: got {got}");
+            }
+        }
     }
 }

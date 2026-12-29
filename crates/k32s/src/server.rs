@@ -1,5 +1,4 @@
-use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,14 +10,17 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use proto::{mdns, NodeStatus};
+use proto::NodeStatus;
 use serde::Deserialize;
 
 use crate::api::Workload;
 use crate::cluster::Cluster;
 
 const LARGEST_IMAGE: usize = 4 * 1024 * 1024;
-const REJOIN: Duration = Duration::from_secs(5);
+
+#[cfg_attr(target_os = "macos", path = "bonjour.rs")]
+#[cfg_attr(not(target_os = "macos"), path = "multicast.rs")]
+mod discovery;
 
 type Shared = Arc<Mutex<Cluster>>;
 type Answer = Result<Response, Failure>;
@@ -93,60 +95,9 @@ async fn logs(State(c): State<Shared>, Param((workload, index)): Param<(String, 
     Ok(Json(found.ok_or_else(|| missing(&format!("{workload}-{index}")))?).into_response())
 }
 
-fn listen_mdns() -> Result<UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_reuse_address(true)?;
-    socket.set_reuse_port(true)?;
-    socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, mdns::PORT).into())?;
-    socket.set_read_timeout(Some(REJOIN))?;
-    Ok(socket.into())
-}
-
-fn join_networks(socket: &UdpSocket) -> bool {
-    let mut joined = false;
-    for interface in if_addrs::get_if_addrs().unwrap_or_default() {
-        let std::net::IpAddr::V4(address) = interface.ip() else { continue };
-        if !address.is_loopback() {
-            joined |= match socket.join_multicast_v4(&mdns::GROUP.into(), &address) {
-                Ok(()) => true,
-                Err(e) => e.kind() == ErrorKind::AddrInUse,
-            };
-        }
-    }
-    joined
-}
-
-fn answer_mdns(socket: UdpSocket, port: u16) {
-    let mut buffer = [0; 1500];
-    let (mut joined, mut checked) = (true, None::<Instant>);
-    loop {
-        if checked.is_none_or(|at| at.elapsed() >= REJOIN) {
-            let now = join_networks(&socket);
-            if now != joined {
-                eprintln!("{}", if now { "nodes can find this server again" } else { "no network, so nodes can't find this server yet" });
-            }
-            (joined, checked) = (now, Some(Instant::now()));
-        }
-        match socket.recv_from(&mut buffer) {
-            Ok((len, from)) => {
-                if let Some(answer) = mdns::answer(&buffer[..len], port) {
-                    let _ = socket.send_to(&answer, from);
-                }
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(_) => std::thread::sleep(Duration::from_secs(1)),
-        }
-    }
-}
-
 pub fn run(data: &Path, port: u16) -> Result<()> {
     std::fs::create_dir_all(data).with_context(|| format!("can't create {}", data.display()))?;
     let cluster: Shared = Arc::new(Mutex::new(Cluster::open(&data.join("k32s.db"))?));
-    match listen_mdns() {
-        Ok(socket) => drop(std::thread::spawn(move || answer_mdns(socket, port))),
-        Err(e) => eprintln!("nodes can't find this server by themselves: {e:#}"),
-    }
     let ticking = cluster.clone();
     std::thread::spawn(move || {
         let mut last = Instant::now();
@@ -162,6 +113,8 @@ pub fn run(data: &Path, port: u16) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await;
         let listener = listener.with_context(|| format!("can't listen on port {port}"))?;
+        let port = listener.local_addr()?.port();
+        discovery::advertise(port);
         println!("k32s server on port {port}, data in {}", data.display());
         let stop = async { drop(tokio::signal::ctrl_c().await) };
         tokio::select! {

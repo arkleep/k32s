@@ -19,8 +19,12 @@ pub struct Workload {
     pub cpu_request: u32,
     pub cpu_limit: u32,
     pub memory: u32,
+    #[serde(default)]
+    pub sram: u32,
     pub gpio: Vec<u8>,
     pub arg: u32,
+    #[serde(default)]
+    pub agent: Option<proto::AgentId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -69,6 +73,7 @@ pub struct Used {
     pub flash: u32,
     pub incoming: u32,
     pub slots: u32,
+    pub trusted: u32,
     pub gpio: Vec<u8>,
     pub images: Vec<String>,
 }

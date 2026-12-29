@@ -2,10 +2,36 @@ pub mod mdns;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AgentId(pub [u8; 8]);
+
+impl From<AgentId> for String {
+    fn from(id: AgentId) -> Self {
+        format!("{:016x}", u64::from_be_bytes(id.0))
+    }
+}
+
+impl TryFrom<String> for AgentId {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let error = "expected a 16-digit hexadecimal agent ID";
+        if value.len() != 16 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(error);
+        }
+        u64::from_str_radix(&value, 16).map(|id| Self(id.to_be_bytes())).map_err(|_| error)
+    }
+}
+
+fn reported_agent<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AgentId>, D::Error> {
+    Option::<String>::deserialize(d)?.filter(|s| !s.is_empty()).map(AgentId::try_from).transpose().map_err(serde::de::Error::custom)
+}
+
 pub const PORT: u16 = 6532;
 pub const POLL_MS: u32 = 5000;
 pub const FOLLOW_POLL_MS: u32 = 1000;
 pub const RAM_STEP: u32 = 32 * 1024;
+pub const SRAM_STEP: u32 = 8 * 1024;
 pub const FLASH_STEP: u32 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +76,8 @@ pub struct WorkloadSpec {
     pub cpu_request: u32,
     pub cpu_limit: u32,
     pub memory: u32,
+    #[serde(default)]
+    pub sram: u32,
     pub gpio: Vec<u8>,
     pub arg: u32,
 }
@@ -73,6 +101,8 @@ pub struct WorkloadStatus {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Capacity {
+    #[serde(default)]
+    pub sram: Option<u32>,
     pub cpu: u32,
     pub memory: u32,
     pub flash: u32,
@@ -93,6 +123,8 @@ pub struct NodeStatus {
     pub uptime_ms: u64,
     pub capacity: Capacity,
     pub allow_trusted: bool,
+    #[serde(default, deserialize_with = "reported_agent", skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
     pub problem: Option<String>,
     #[serde(default)]
     pub stored: Option<Stored>,
@@ -128,4 +160,21 @@ pub fn esp32_pin_input_only(pin: u8) -> bool {
 
 pub fn round_up(value: u32, step: u32) -> u32 {
     value.div_ceil(step) * step
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_nodes_have_no_agent_id() {
+        let old = r#"{"node":"a","chip":"esp32","boot":1,"uptime_ms":10,"capacity":{"cpu":1000,"memory":100,"flash":100,"slots":6},"allow_trusted":false,"workloads":[]}"#;
+        let mut status: NodeStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(status.agent, None);
+        status.agent = Some(AgentId([0xab; 8]));
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(json.contains("abababababababab"));
+        assert_eq!(serde_json::from_str::<NodeStatus>(&json).unwrap(), status);
+        assert!(serde_json::from_str::<NodeStatus>(&json.replace("abababababababab", "abcd")).is_err());
+    }
 }

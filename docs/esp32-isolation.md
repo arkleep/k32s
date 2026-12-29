@@ -29,12 +29,15 @@ Measured on the ESP32-WROVER-E (chip revision 3.0, 8 MB PSRAM) with ESP-IDF 6.1.
 10. **Handle hardware loops on system calls.** When `syscall` is the last instruction of a loop, the kernel has to do the jump back itself.
 11. **Read DPORT registers with ESP-IDF's reader.** A plain read can return garbage while the other core uses the peripheral bus.
 12. **Run `memw` before jumping to the gate.** A store can still be waiting in the CPU. If the process ID changes first, the store goes to the kernel's memory at that address and the workload loses it. Without the `memw`, the good workload's memory was corrupted within a second.
+13. **Take the workload vectors' page from `0x4009E000`, never from the heap.** Page ownership only exists in the first 128 KB of instruction RAM. When that was full, ESP-IDF's allocator returned a page from another block, where the page isn't protected and addresses run backwards, so filling it overwrote the heap. The page is now reserved, and the agent doesn't link when its code grows into it.
+14. **Keep the heap away from core 1's ROM data** (`0x3FFE4350`-`0x3FFE5230`, and the stack below `0x3FFE7E30`). The boot ROM clears it when core 1 is reset, and ESP-IDF gives this memory to the heap.
+15. **Take core 1 out of the workload before restarting the chip.** A software restart keeps core 1's process ID (rule 7), so core 1 can't start the new boot. The board then hangs for about 9 seconds until a watchdog resets it. The agent first blocks new entries into workloads, then resets core 1 into a small loop as the kernel. If core 1 fails to confirm kernel entry, the agent requests a full system reset through ROM. In a test with a workload that never waits, 6 of 6 restarts hung without this.
 
 ## Denied accesses are mostly invisible
 
 | Access | What the chip reports |
 |---|---|
-| Kernel's or another workload's data RAM | Nothing. Loads return junk, stores are dropped. |
+| Kernel's or another workload's data RAM | Nothing. Loads return junk, stores are dropped. The exception is the end of the current kernel stack, where a watchpoint stops the workload. |
 | Kernel instruction RAM, peripherals, RTC memory, unmapped addresses | A status bit that stays set until the next full reset, so at most one detection per boot |
 
 A stray data access is therefore contained, but the workload that made it can't be identified or killed.
@@ -49,9 +52,13 @@ Core 0 looks once per millisecond. If a workload has kept core 1 for 8 ms withou
 agent/flash.sh /dev/cu.usbserial-54790253961 --selftest
 ```
 
-It is finished when it prints `DONE`. Press Ctrl+] to leave the monitor.
+Look for 40 passing cases, a final `RESULT PASS 0 failed` with at least one Wi-Fi scan, then `DONE`. Press Ctrl+] to leave the monitor. On 2026-12-29 the WROVER-E passed 40/40, completed 16 Wi-Fi scans and measured a median of 1,719 cycles per system call at 160 MHz.
 
-A good workload runs next to one that breaks a rule, 20 cases twice over, while core 0 scans for Wi-Fi networks. After every case it checks known values planted in kernel PSRAM, internal RAM and GPIO.
+The self-test takes the last two 64 KiB pages of the agent partition for its two ELFs. The script checks all three sizes before flashing. This leaves the blob directory and stored images intact. The optional `--channel-stress` mode runs the 20-second channel reproducer on both cores before the isolation suite. It deliberately uses the channel API described in [design.md](design.md).
+
+Run `agent/flash.sh /dev/cu.usbserial-54790253961 --no-monitor` to restore the normal agent and retain the board's settings. Use `k32s node flash` to replace the settings from `node.toml` as well.
+
+A good workload runs next to one that breaks a rule, 20 cases twice over, while core 0 scans for Wi-Fi networks. After every case it checks known values planted in kernel PSRAM, internal RAM, everything free around core 1's ROM data, and GPIO.
 
 ## Cost
 

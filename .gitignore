@@ -1,5 +1,6 @@
 backups/
 target/
+build-k32s/
 .embuild/
 .idea/
 .DS_Store

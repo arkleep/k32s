@@ -31,6 +31,13 @@ pub const ESP32: Layout = Layout {
     rodata: Window { start: 0x3F40_0000, len: 16 * FLASH_PAGE },
     data: Window { start: 0x3FA0_0000, len: 0x20_0000 },
 };
+pub const ESP32_TRUSTED: Layout = Layout {
+    code: Window { start: 0x4030_0000, len: 16 * FLASH_PAGE },
+    rodata: Window { start: 0x3F70_0000, len: 16 * FLASH_PAGE },
+    data: Window { start: 0x3FA1_0000, len: 62 * 0x8000 },
+};
+pub const TRUSTED_TLS: u32 = 128;
+const TRUSTED_HEADER: u32 = 0x3F70_0100;
 pub const ESP32_MIN_STACK: u32 = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +56,7 @@ pub enum Error {
     NoCode,
     BadEntry,
     RamTooSmall,
+    NoHeader,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +94,48 @@ impl Plan {
             Some(need) if need <= ram && ram <= layout.data.len => Ok((layout.data.start + ram) & !15),
             _ => Err(Error::RamTooSmall),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trusted {
+    pub agent: [u8; 8],
+    pub stack: u32,
+    pub heap: u32,
+    pub tls: u32,
+    pub tls_len: u32,
+    pub stop: u32,
+}
+
+impl Trusted {
+    pub fn check_limits(&self, memory: u32, sram: u32) -> Result<(), &'static str> {
+        const SMALLEST_HEAP: u32 = 4096;
+        if self.stack == 0 || self.stack >= sram {
+            return Err("the main task's stack must fit inside the sram limit");
+        }
+        if memory > ESP32_TRUSTED.data.len || self.heap + SMALLEST_HEAP > ESP32_TRUSTED.data.start + memory {
+            return Err("the memory limit is too small for the app's data and a heap");
+        }
+        Ok(())
+    }
+
+    pub fn read(elf: &[u8], plan: &Plan) -> Result<Trusted, Error> {
+        let holds = |s: &&Segment| s.vaddr <= TRUSTED_HEADER && TRUSTED_HEADER - s.vaddr + 32 <= s.file_len;
+        let constants = plan.segments().iter().find(holds).ok_or(Error::NoHeader)?;
+        let at = constants.offset + (TRUSTED_HEADER - constants.vaddr);
+        if bytes(elf, at)? != *b"K32T" {
+            return Err(Error::NoHeader);
+        }
+        let word = |i: u32| u32_at(elf, at + 12 + i * 4);
+        let trusted =
+            Trusted { agent: bytes(elf, at + 4)?, stack: word(0)?, heap: word(1)?, tls: word(2)?, tls_len: word(3)?, stop: word(4)? };
+        let tls_ok = trusted.tls_len <= TRUSTED_TLS - 4
+            && ESP32_TRUSTED.rodata.holds(trusted.tls, trusted.tls_len)
+            && (trusted.tls_len == 0 || Window { start: constants.vaddr, len: constants.file_len }.holds(trusted.tls, trusted.tls_len));
+        if !tls_ok || !ESP32_TRUSTED.data.holds(trusted.heap, 0) {
+            return Err(Error::NoHeader);
+        }
+        Ok(trusted)
     }
 }
 

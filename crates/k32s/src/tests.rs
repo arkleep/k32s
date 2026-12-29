@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use node::{Image, Link, LogBuffer, Node, Outcome, Runtime};
+use node::{Image, Link, LogBuffer, Node, Outcome, Runtime, Tries};
 use proto::{NodeStatus, Phase, Restart, WorkloadSpec};
 
 use crate::api::{Instance, Workload};
@@ -35,7 +35,7 @@ impl Runtime for Simulated {
         }
         Image::Ready
     }
-    fn start(&mut self, spec: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>) -> Result<u32, String> {
+    fn start(&mut self, spec: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>, _: Tries) -> Result<u32, String> {
         log.lock().unwrap().push(format!("{} got {}\n", spec.name, spec.arg).as_bytes());
         Ok(spec.arg)
     }

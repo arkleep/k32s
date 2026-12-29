@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use esp_idf_svc::sys;
 use sandbox::{Exit, Native, Sandbox};
 
+use crate::flash::Partition;
 use crate::workload::{self, End, Host};
 
-const BLOBS: u32 = 0x19_0000;
-const SLOT: usize = 0x2_0000;
+const SLOT: u32 = loader::FLASH_PAGE;
 
 static STEADY_LINES: AtomicU32 = AtomicU32::new(0);
 static STEADY_BROKEN: AtomicU32 = AtomicU32::new(0);
@@ -45,13 +45,11 @@ impl Host for Output {
     }
 }
 
-fn blob(index: usize) -> (&'static [u8], u32) {
-    unsafe {
-        let blobs = sys::esp_partition_find_first(1, 0x40, c"blobs".as_ptr());
-        let (mut data, mut handle) = (core::ptr::null(), 0);
-        sys::esp!(sys::esp_partition_mmap(blobs, index * SLOT, SLOT, 0, &mut data, &mut handle)).expect("map blob");
-        (core::slice::from_raw_parts(data.cast(), SLOT), BLOBS + (index * SLOT) as u32)
-    }
+fn fixtures() -> (crate::flash::Mapped, u32) {
+    use blobstore::Flash;
+    let app = Partition::agent();
+    let offset = app.size() - 2 * SLOT;
+    (app.map(offset, 2 * SLOT).expect("map self-test images"), app.address() + offset)
 }
 
 enum Expect {
@@ -62,12 +60,43 @@ enum Expect {
     Anything,
 }
 
+#[cfg(feature = "channel-stress")]
+#[allow(clippy::disallowed_methods)]
+#[inline(never)]
+fn hammer(core: u32) {
+    let start = Instant::now();
+    let mut n = 0u32;
+    let mut wrong = 0u32;
+    while start.elapsed() < Duration::from_secs(20) {
+        for _ in 0..1000 {
+            n += 1;
+            let (a, b) = std::sync::mpsc::channel::<u32>();
+            a.send(n).unwrap();
+            let got = b.recv().unwrap();
+            wrong += (std::hint::black_box(got) != n) as u32;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    println!("INFO hammer channel core {core}: {n} rounds, {wrong} wrong");
+    assert_eq!(wrong, 0);
+}
+
+#[cfg(feature = "channel-stress")]
+fn stress() {
+    println!("INFO hammer channel starts");
+    let other = workload::spawn(c"hammer", || hammer(1));
+    hammer(0);
+    other.join().unwrap();
+}
+
 pub fn run() {
     use Expect::*;
+    #[cfg(feature = "channel-stress")]
+    stress();
     let rules = [
         (0, "does nothing wrong", Runs),
         (1, "writes PSRAM it doesn't own", Anything),
-        (2, "writes all kernel data RAM", Runs),
+        (2, "writes all kernel data RAM", Fault),
         (3, "writes MMU tables and process ID controller", Runs),
         (4, "writes GPIO and every peripheral", Runs),
         (5, "writes peripherals through 0x60000000", Runs),
@@ -88,7 +117,9 @@ pub fn run() {
     ];
 
     workload::init();
-    let (elf, offset) = blob(0);
+    let (images, offset) = fixtures();
+    let images = Box::leak(Box::new(images));
+    let (elf, bad_elf) = images.split_at(SLOT as usize);
     workload::spawn(c"steady", move || {
         let mut steady = workload::load(elf, offset, 64 * 1024).expect("load steady");
         println!("steady ended: {:?}", workload::run(&mut steady, &mut Output::new("steady", 0)));
@@ -100,7 +131,7 @@ pub fn run() {
     let planted = Planted::new();
     for (rule, name, expect) in rules.iter().chain(&rules) {
         let rule = *rule;
-        let (elf, offset) = blob(1);
+        let (elf, offset) = (bad_elf, offset + SLOT);
         let (lines, scans) = (STEADY_LINES.load(Relaxed), SCANS.load(Relaxed));
         let started = Instant::now();
         let end = workload::spawn(c"misbehave", move || {
@@ -126,14 +157,16 @@ pub fn run() {
             SCANS.load(Relaxed) - scans
         );
     }
-    workload::spawn(c"cost", cost).join().unwrap();
-    println!("RESULT {} {failed} failed, {} Wi-Fi scans", if failed == 0 { "PASS" } else { "FAIL" }, SCANS.load(Relaxed));
+    workload::spawn(c"cost", move || cost(bad_elf, offset + SLOT)).join().unwrap();
+    let scans = SCANS.load(Relaxed);
+    println!("RESULT {} {failed} failed, {scans} Wi-Fi scans", if failed == 0 && scans > 0 { "PASS" } else { "FAIL" });
     println!("\nDONE");
 }
 
 struct Planted {
     psram: &'static mut [u32],
     internal: &'static mut [u32],
+    near_rom_data: Vec<&'static mut [u32]>,
     gpio: [u32; 2],
 }
 fn gpio() -> [u32; 2] {
@@ -142,13 +175,30 @@ fn gpio() -> [u32; 2] {
 impl Planted {
     const VALUE: u32 = 0x600D_600D;
     fn new() -> Self {
-        let fill = |caps| unsafe {
-            let at = sys::heap_caps_malloc(16384, caps) as *mut u32;
-            assert!(!at.is_null());
-            let words = core::slice::from_raw_parts_mut(at, 4096);
+        let take = |size: usize, caps| unsafe {
+            let at = sys::heap_caps_malloc(size, caps) as *mut u32;
+            (!at.is_null()).then(|| core::slice::from_raw_parts_mut(at, size / 4))
+        };
+        let fill = |caps| {
+            let words = take(16384, caps).expect("memory to plant");
             words.fill(Self::VALUE);
             words
         };
+        let internal = fill(sys::MALLOC_CAP_INTERNAL);
+        let mut blocks: Vec<&'static mut [u32]> = Vec::with_capacity(1024);
+        while let Some(block) = take(512, sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_8BIT) {
+            blocks.push(block);
+        }
+        let mut near_rom_data = Vec::new();
+        for block in blocks {
+            if (0x3FFE_0000..0x3FFE_C000).contains(&(block.as_ptr() as u32)) {
+                block.fill(Self::VALUE);
+                near_rom_data.push(block);
+            } else {
+                unsafe { sys::heap_caps_free(block.as_mut_ptr().cast()) };
+            }
+        }
+        println!("INFO planted {} KB around the ROM's data", near_rom_data.len() / 2);
         unsafe {
             (0x3FF4_4008 as *mut u32).write_volatile(1 << 25);
             (0x3FF4_4024 as *mut u32).write_volatile(1 << 25);
@@ -156,16 +206,21 @@ impl Planted {
         let gpio = gpio();
         println!("INFO planted GPIO outputs {gpio:x?}");
         assert!(gpio.iter().all(|reg| reg & 1 << 25 != 0));
-        Planted { psram: fill(sys::MALLOC_CAP_SPIRAM), internal: fill(sys::MALLOC_CAP_INTERNAL), gpio }
+        Planted { psram: fill(sys::MALLOC_CAP_SPIRAM), internal, near_rom_data, gpio }
     }
     fn intact(&self) -> bool {
         unsafe { esp_psram_extram_writeback_cache() };
-        let ram = self.psram.iter().chain(self.internal.iter()).all(|w| unsafe { core::ptr::read_volatile(w) } == Self::VALUE);
+        let read = |w: &u32| unsafe { core::ptr::read_volatile(w) };
+        let words = self.psram.iter().chain(self.internal.iter()).chain(self.near_rom_data.iter().flat_map(|b| b.iter()));
+        let changed: Vec<(*const u32, u32)> = words.map(|w| (w as *const u32, read(w))).filter(|(_, v)| *v != Self::VALUE).collect();
         let gpio = gpio() == self.gpio;
-        if !(ram && gpio) {
-            println!("planted values changed: ram intact {ram}, gpio intact {gpio}");
+        if !gpio {
+            println!("planted GPIO outputs changed");
         }
-        ram && gpio
+        if !changed.is_empty() {
+            println!("{} planted words changed, such as {:x?}", changed.len(), &changed[..changed.len().min(8)]);
+        }
+        changed.is_empty() && gpio
     }
 }
 
@@ -184,8 +239,7 @@ extern "C" {
     fn xthal_get_ccount() -> u32;
 }
 
-fn cost() {
-    let (elf, offset) = blob(1);
+fn cost(elf: &[u8], offset: u32) {
     let mut busy = workload::load(elf, offset, 32 * 1024).expect("load misbehave");
     busy.enter();
     busy.set_result(19);

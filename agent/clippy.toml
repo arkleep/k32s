@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::sync::mpsc::channel", reason = "can corrupt the caller's registers on Xtensa, use crate::queue::Queue (see docs/design.md)" },
+    { path = "std::sync::mpsc::sync_channel", reason = "can corrupt the caller's registers on Xtensa, use crate::queue::Queue (see docs/design.md)" },
+]

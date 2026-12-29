@@ -20,7 +20,7 @@ impl Network {
         sys::esp!(unsafe { sys::esp_netif_init() }).expect("netif");
         sys::esp!(unsafe { sys::uart_driver_install(0, 8192, 0, 0, core::ptr::null_mut(), 0) }).expect("uart");
         let listener = TcpListener::bind(ADDRESS).expect("listen");
-        workload::spawn_on(Core::Core0, c"usblink", 8192, move || listener.incoming().flatten().for_each(relay));
+        workload::spawn_on(Core::Core0, workload::AGENT_PRIORITY, c"usblink", 8192, move || listener.incoming().flatten().for_each(relay));
         Network
     }
     pub fn ensure_up(&mut self) -> Result<(), String> {

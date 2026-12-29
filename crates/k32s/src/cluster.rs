@@ -144,8 +144,7 @@ impl Cluster {
     }
 
     fn workload(&self, name: &str) -> Result<Option<Workload>> {
-        let spec: Option<String> =
-            self.db.query_row("SELECT spec FROM workloads WHERE name = ?", [name], |r| r.get(0)).optional()?;
+        let spec: Option<String> = self.db.query_row("SELECT spec FROM workloads WHERE name = ?", [name], |r| r.get(0)).optional()?;
         Ok(spec.map(|s| serde_json::from_str(&s)).transpose()?)
     }
 
@@ -174,8 +173,7 @@ impl Cluster {
     pub fn nodes(&self) -> Result<Vec<NodeView>> {
         let mut query = self.db.prepare("SELECT status FROM nodes ORDER BY id")?;
         let statuses: Vec<String> = query.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        let workloads: HashMap<String, Workload> =
-            self.all_workloads()?.into_iter().map(|w| (w.name.clone(), w)).collect();
+        let workloads: HashMap<String, Workload> = self.all_workloads()?.into_iter().map(|w| (w.name.clone(), w)).collect();
         let instances = self.instances()?;
         let mut nodes = Vec::new();
         for status in statuses {
@@ -302,8 +300,7 @@ impl Cluster {
             for report in &reports {
                 let mine = "SELECT workload, idx, boot, log_end FROM instances WHERE uid = ? AND node = ?";
                 let read = |r: &Row| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?, r.get::<_, i64>(3)?));
-                let Some((workload, index, known_boot, log_end)) =
-                    c.db.query_row(mine, params![report.uid as i64, id], read).optional()?
+                let Some((workload, index, known_boot, log_end)) = c.db.query_row(mine, params![report.uid as i64, id], read).optional()?
                 else {
                     continue;
                 };
@@ -328,6 +325,12 @@ impl Cluster {
                     ],
                 )?;
             }
+            for i in c.instances()?.into_iter().filter(|i| i.node.as_ref() == Some(&id) && !i.phase.finished()) {
+                let Some(w) = c.workload(&i.workload)? else { continue };
+                if schedule::incompatible(&w, &status).is_some() || (i.phase == Phase::Backoff && schedule::short_sram(&w, &status)) {
+                    c.restart(&i, None)?;
+                }
+            }
             c.schedule()?;
             c.desired(&id)
         })
@@ -347,6 +350,7 @@ impl Cluster {
                 cpu_request: w.cpu_request,
                 cpu_limit: w.cpu_limit,
                 memory: w.memory,
+                sram: w.sram,
                 gpio: w.gpio,
                 arg: w.arg,
             });
@@ -611,5 +615,63 @@ mod tests {
         let mut c = Cluster::open(&path).unwrap();
         wait(&mut c, 10);
         assert_eq!(poll(&mut c, "a", vec![]), before);
+    }
+
+    fn trusted_board(name: &str) -> NodeStatus {
+        NodeStatus { agent: Some(proto::AgentId([1; 8])), allow_trusted: true, ..status(name) }
+    }
+
+    fn apply_trusted(c: &mut Cluster) {
+        let elf = crate::manifest::tests::trusted_elf([1; 8]);
+        let image = c.put_image(&elf).unwrap();
+        c.apply(Workload {
+            mode: proto::Mode::Trusted,
+            sram: 32768,
+            agent: Some(proto::AgentId([1; 8])),
+            image,
+            size: elf.len() as u32,
+            ..workload("app")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn revalidates_assignments_after_reflash_or_opt_out() {
+        for opt_out in [true, false] {
+            let mut c = cluster();
+            apply_trusted(&mut c);
+            let mut a = trusted_board("a");
+            let first = c.poll(a.clone()).unwrap().workloads[0].uid;
+            a.boot += 1;
+            if opt_out {
+                a.allow_trusted = false
+            } else {
+                a.agent = Some(proto::AgentId([2; 8]))
+            }
+            assert!(c.poll(a).unwrap().workloads.is_empty());
+            assert_eq!(only(&c).phase, Phase::Pending);
+            let replacement = c.poll(trusted_board("b")).unwrap();
+            assert_ne!(replacement.workloads[0].uid, first);
+        }
+    }
+
+    #[test]
+    fn checks_contiguous_sram_on_placement_and_backoff() {
+        let mut c = cluster();
+        apply_trusted(&mut c);
+        let mut a = trusted_board("a");
+        a.capacity.sram = Some(31000);
+        assert!(c.poll(a.clone()).unwrap().workloads.is_empty());
+        assert!(only(&c).reason.contains("sram"));
+        a.capacity.sram = Some(32768);
+        let uid = c.poll(a.clone()).unwrap().workloads[0].uid;
+        a.capacity.sram = Some(1000);
+        a.workloads = vec![report(uid, Phase::Running, None)];
+        assert_eq!(c.poll(a.clone()).unwrap().workloads[0].uid, uid);
+        let b = trusted_board("b");
+        c.poll(b.clone()).unwrap();
+        a.workloads = vec![report(uid, Phase::Backoff, None)];
+        assert!(c.poll(a).unwrap().workloads.is_empty());
+        assert_eq!(c.poll(b).unwrap().workloads.len(), 1);
     }
 }

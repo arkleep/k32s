@@ -1,2 +1,3 @@
 ssid = "my-network"
 password = "my-password"
+allow_trusted = false

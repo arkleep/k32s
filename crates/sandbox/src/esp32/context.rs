@@ -54,6 +54,7 @@ extern "C" {
     pub fn k32s_enter(ctx: *mut Context);
     pub fn k32s_gate();
     pub fn k32s_reborn();
+    pub fn k32s_parked();
 }
 #[no_mangle]
 pub static mut k32s_page: *mut u32 = core::ptr::null_mut();
@@ -61,6 +62,9 @@ pub static mut k32s_page: *mut u32 = core::ptr::null_mut();
 pub static mut k32s_page_owner: *mut Context = core::ptr::null_mut();
 #[no_mangle]
 pub static mut k32s_current: *mut Context = core::ptr::null_mut();
+
+#[no_mangle]
+pub static mut k32s_closed: u32 = 0;
 
 #[no_mangle]
 pub static mut k32s_window: [u32; 2] = [0; 2];
@@ -265,6 +269,8 @@ global_asm!(
     .word   0x3FF00504
 .Lwindow:
     .word   k32s_window
+.Lclosed:
+    .word   k32s_closed
 .Lcache_ctrl1:
     .word   0x3FF0005C
 .Lcache_state:
@@ -281,6 +287,10 @@ k32s_enter:
     s32i    a3, a2, {k_ps}
     s32i    a0, a2, {k_a0}
     s32i    a1, a2, {k_a1}
+    l32r    a3, .Lclosed
+4:  memw
+    l32i    a4, a3, 0
+    bnez    a4, 4b
     and     a12, a12, a12
     .rept 4
     rotw    3
@@ -533,7 +543,7 @@ k32s_gate:
     fix_timer ccompare1, {k_ccompare1}
     fix_timer ccompare2, {k_ccompare2}
 
-.Lback_to_kernel:
+    .macro close_window
     l32r    a2, .Lapb_reg
     l32r    a3, .Lcache_state
 2:  memw
@@ -550,6 +560,10 @@ k32s_gate:
     isync
     movi    a1, 0
     s32i    a1, a0, {in_user}
+    .endm
+
+.Lback_to_kernel:
+    close_window
     l32i    a1, a0, {exits}
     addi    a1, a1, 1
     s32i    a1, a0, {exits}
@@ -596,6 +610,23 @@ k32s_reborn:
     wsr.ccompare0 a1
     esync
     j       .Lback_to_kernel
+
+    .align  4
+    .global k32s_parked
+k32s_parked:
+    movi    a0, 0
+    wsr.lcount a0
+    wsr.intenable a0
+    movi    a0, 15
+    wsr.ps  a0
+    rsync
+    movi    a0, 0
+    wsr.windowbase a0
+    rsync
+    l32r    a0, .Lcurrent
+    l32i    a0, a0, 0
+    close_window
+3:  j       3b
     "#,
     k_ps = const offset_of!(Context, k_ps),
     k_a0 = const offset_of!(Context, k_a0),

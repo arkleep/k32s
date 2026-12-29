@@ -6,10 +6,17 @@ pub struct Partition(&'static sys::esp_partition_t);
 unsafe impl Send for Partition {}
 
 impl Partition {
+    #[cfg(not(feature = "selftest"))]
     pub fn find(name: &core::ffi::CStr) -> Option<Partition> {
         let any = sys::esp_partition_subtype_t_ESP_PARTITION_SUBTYPE_ANY;
         let data = sys::esp_partition_type_t_ESP_PARTITION_TYPE_DATA;
         unsafe { sys::esp_partition_find_first(data, any, name.as_ptr()).as_ref().map(Partition) }
+    }
+    #[cfg(feature = "selftest")]
+    pub fn agent() -> Partition {
+        let app = sys::esp_partition_type_t_ESP_PARTITION_TYPE_APP;
+        let factory = sys::esp_partition_subtype_t_ESP_PARTITION_SUBTYPE_APP_FACTORY;
+        unsafe { Partition(sys::esp_partition_find_first(app, factory, c"agent".as_ptr()).as_ref().expect("agent partition")) }
     }
     pub fn address(&self) -> u32 {
         self.0.address

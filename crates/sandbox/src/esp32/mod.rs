@@ -10,13 +10,17 @@ use crate::{Args, Error, Exit, Fault, Sandbox};
 use context::*;
 use mmu::*;
 
-const CODE: u32 = loader::ESP32.code.start;
-const RODATA: u32 = loader::ESP32.rodata.start;
 const RAM: u32 = loader::ESP32.data.start;
 const CODE_PAGES: u32 = loader::ESP32.code.len / FLASH_PAGE;
 
+const VECTOR_PAGE: usize = 0x4009_E000;
 const IRAM_PAGE: usize = 8192;
-const EXECUTABLE: u32 = 1;
+const CORE1_ROM_DATA: [usize; 2] = [0x3FFE_4350, 0x3FFE_5230];
+const CORE1_ROM_STACK: [usize; 2] = [0x3FFE_7A30, 0x3FFE_7E30];
+
+#[used]
+#[link_section = ".reserved_memory_address"]
+static KEEP_OUT_OF_THE_HEAP: [[usize; 2]; 3] = [[VECTOR_PAGE, VECTOR_PAGE + IRAM_PAGE], CORE1_ROM_DATA, CORE1_ROM_STACK];
 
 const FIRST_PID: u32 = 2;
 const SLOTS: usize = 6;
@@ -48,9 +52,9 @@ static mut SPARE_FLASH: u32 = 0;
 extern "C" {
     fn esp_mmu_vaddr_to_paddr(vaddr: *const u8, out: *mut u32, target: *mut u32) -> i32;
     fn esp_cpu_configure_region_protection();
-    fn heap_caps_aligned_alloc(align: usize, size: usize, caps: u32) -> *mut core::ffi::c_void;
 }
 
+#[inline(always)]
 fn core_id() -> u32 {
     let id: u32;
     unsafe { core::arch::asm!("rsr.prid {0}", "extui {0}, {0}, 13, 1", out(reg) id) };
@@ -64,10 +68,7 @@ pub fn init() -> Result<(), Error> {
         let (mut phys, mut target) = (0, 0);
         assert_eq!(esp_mmu_vaddr_to_paddr(init as *const () as *const u8, &mut phys, &mut target), 0);
         SPARE_FLASH = phys / FLASH_PAGE;
-        k32s_page = heap_caps_aligned_alloc(IRAM_PAGE, IRAM_PAGE, EXECUTABLE).cast();
-        if k32s_page.is_null() {
-            return Err(Error::NoMemory);
-        }
+        k32s_page = VECTOR_PAGE as *mut u32;
         for pid in FIRST_PID..FIRST_PID + SLOTS as u32 {
             unmap(pid);
         }
@@ -98,6 +99,63 @@ fn unmap(pid: u32) {
 pub struct Esp32 {
     slot: usize,
     _pages: Pages,
+}
+
+fn load_data(elf: &[u8], plan: &Plan, start: u32, ram: u32) -> Result<Pages, Error> {
+    let pages = Pages::alloc(ram / RAM_PAGE)?;
+    pages.init(|index, page| {
+        let page_start = start + index * RAM_PAGE;
+        for s in plan.segments().iter().filter(|s| s.kind == Kind::Data) {
+            let from = s.vaddr.max(page_start);
+            let to = (s.vaddr + s.file_len).min(page_start + RAM_PAGE);
+            if from < to {
+                let file = (s.offset + (from - s.vaddr)) as usize;
+                let len = (to - from) as usize;
+                page[(from - page_start) as usize..][..len].copy_from_slice(&elf[file..file + len]);
+            }
+        }
+    });
+    Ok(pages)
+}
+
+fn map_flash(plan: &Plan, layout: &Layout, own: u32, code: u32, rodata: u32) {
+    for s in plan.segments().iter().filter(|s| s.kind != Kind::Data) {
+        let (window, entry) = match s.kind {
+            Kind::Code => (layout.code.start, code),
+            _ => (layout.rodata.start, rodata),
+        };
+        let first = (s.vaddr - window) / FLASH_PAGE;
+        let count = (s.vaddr - window + s.mem_len - 1) / FLASH_PAGE - first + 1;
+        map([Entries { first: entry + first, count, value: own + s.offset / FLASH_PAGE, step: 1 }]);
+    }
+}
+
+pub fn load_trusted(elf: &[u8], flash_offset: u32, plan: &Plan, ram: u32) -> Result<(), Error> {
+    const LAYOUT: Layout = loader::ESP32_TRUSTED;
+    const FLASH_MAPPED: i32 = 0;
+    if flash_offset % FLASH_PAGE != 0 {
+        return Err(Error::BadImage(loader::Error::Misaligned));
+    }
+    if ram % RAM_PAGE != 0 || ram > LAYOUT.data.len {
+        return Err(Error::NoMemory);
+    }
+    for s in plan.segments().iter().filter(|s| s.kind != Kind::Data) {
+        for page in (s.vaddr / FLASH_PAGE..=(s.vaddr + s.mem_len - 1) / FLASH_PAGE).map(|p| p * FLASH_PAGE) {
+            let (mut phys, mut target) = (0, 0);
+            if unsafe { esp_mmu_vaddr_to_paddr(page as *const u8, &mut phys, &mut target) } == FLASH_MAPPED {
+                return Err(Error::NoSlot);
+            }
+        }
+    }
+    let pages = load_data(elf, plan, LAYOUT.data.start, ram)?;
+    let (code, rodata) = ((LAYOUT.code.start - 0x4000_0000) / FLASH_PAGE + 64, (LAYOUT.rodata.start - 0x3F40_0000) / FLASH_PAGE);
+    map_flash(plan, &LAYOUT, flash_offset / FLASH_PAGE, code, rodata);
+    let first = KERNEL_RAM_ENTRY + (LAYOUT.data.start - 0x3F80_0000) / RAM_PAGE;
+    for (i, page) in pages.iter().enumerate() {
+        map([Entries::same(first + i as u32, 1, page)]);
+    }
+    core::mem::forget(pages);
+    Ok(())
 }
 
 struct Slot(usize);
@@ -135,19 +193,7 @@ impl Sandbox for Esp32 {
         let ram = ram.checked_next_multiple_of(RAM_PAGE).ok_or(Error::NoMemory)?;
         let stack = plan.stack_top(&Self::LAYOUT, ram, loader::ESP32_MIN_STACK).map_err(bad)?;
         let slot = Slot::take()?;
-        let pages = Pages::alloc(ram / RAM_PAGE)?;
-        pages.init(|index, page| {
-            let page_start = RAM + index * RAM_PAGE;
-            for s in plan.segments().iter().filter(|s| s.kind == Kind::Data) {
-                let from = s.vaddr.max(page_start);
-                let to = (s.vaddr + s.file_len).min(page_start + RAM_PAGE);
-                if from < to {
-                    let file = (s.offset + (from - s.vaddr)) as usize;
-                    let len = (to - from) as usize;
-                    page[(from - page_start) as usize..][..len].copy_from_slice(&elf[file..file + len]);
-                }
-            }
-        });
+        let pages = load_data(elf, plan, RAM, ram)?;
 
         let pid = FIRST_PID + slot.0 as u32;
         let own = flash_offset / FLASH_PAGE;
@@ -156,15 +202,7 @@ impl Sandbox for Esp32 {
             Entries::same(rodata_entry(pid), 16, own),
             Entries::same(ram_entry(pid), 128, pages.first()),
         ]);
-        for s in plan.segments().iter().filter(|s| s.kind != Kind::Data) {
-            let (window, entry) = match s.kind {
-                Kind::Code => (CODE, code_entry(pid)),
-                _ => (RODATA, rodata_entry(pid)),
-            };
-            let first = (s.vaddr - window) / FLASH_PAGE;
-            let count = (s.vaddr - window + s.mem_len - 1) / FLASH_PAGE - first + 1;
-            map([Entries { first: entry + first, count, value: own + s.offset / FLASH_PAGE, step: 1 }]);
-        }
+        map_flash(plan, &Self::LAYOUT, own, code_entry(pid), rodata_entry(pid));
         for (i, page) in pages.iter().enumerate() {
             map([Entries::same(ram_entry(pid) + 64 + i as u32, 1, page)]);
         }
@@ -266,6 +304,46 @@ fn leave(ctx: &mut Context) -> Exit {
     exit
 }
 
+#[inline(always)]
+unsafe fn restart_core1(ctx: *mut Context, at: u32) {
+    const STALLED_HIGH: u32 = 0x3F << 20;
+    write_volatile(APPCPU_BOOT_ADDR as *mut u32, at);
+    let options = RTC_OPTIONS0 as *mut u32;
+    let stall = RTC_CPU_STALL as *mut u32;
+    let options_was = read_volatile(options) & !(STALL_APPCPU | STALL_APPCPU >> 1);
+    let stall_was = read_volatile(stall) & !STALLED_HIGH;
+    write_volatile(stall, stall_was | STALL_APPCPU_HIGH);
+    write_volatile(options, options_was | STALL_APPCPU);
+    core::arch::asm!("memw", "nop", "nop", "nop", "nop", "nop", "nop", "nop", "nop");
+    if read_volatile(addr_of!((*ctx).in_user)) != 0 {
+        write_volatile(options, options_was | STALL_APPCPU | RESET_APPCPU);
+    }
+    write_volatile(options, options_was);
+    write_volatile(stall, stall_was);
+}
+
+#[link_section = ".iram1.k32s_park"]
+#[inline(never)]
+pub extern "C" fn park() -> bool {
+    const LONGEST_WAIT: u32 = 100_000;
+    const LONGEST_ENTRY: u32 = 2000;
+    unsafe {
+        if core_id() != 0 {
+            return true;
+        }
+        write_volatile(addr_of_mut!(k32s_closed), 1);
+        for _ in 0..LONGEST_ENTRY {
+            core::arch::asm!("memw");
+        }
+        let ctx = read_volatile(addr_of!(k32s_current));
+        if ctx.is_null() || read_volatile(addr_of!((*ctx).in_user)) == 0 {
+            return true;
+        }
+        restart_core1(ctx, k32s_parked as *const () as u32);
+        crate::park_confirmed(LONGEST_WAIT, || read_volatile(addr_of!((*ctx).in_user)) == 0)
+    }
+}
+
 #[link_section = ".iram1.k32s_watchdog"]
 #[inline(never)]
 pub extern "C" fn watchdog() {
@@ -287,18 +365,7 @@ pub extern "C" fn watchdog() {
         let count = read_volatile(addr_of!(COUNT)) + 1;
         write_volatile(addr_of_mut!(COUNT), count);
         if count == LIMIT {
-            write_volatile(APPCPU_BOOT_ADDR as *mut u32, k32s_reborn as *const () as u32);
-            let options = RTC_OPTIONS0 as *mut u32;
-            let stall = RTC_CPU_STALL as *mut u32;
-            let (options_was, stall_was) = (read_volatile(options), read_volatile(stall));
-            write_volatile(stall, stall_was | STALL_APPCPU_HIGH);
-            write_volatile(options, options_was | STALL_APPCPU);
-            core::arch::asm!("memw", "nop", "nop", "nop", "nop", "nop", "nop", "nop", "nop");
-            if read_volatile(addr_of!((*ctx).in_user)) != 0 {
-                write_volatile(options, options_was | STALL_APPCPU | RESET_APPCPU);
-            }
-            write_volatile(options, options_was);
-            write_volatile(stall, stall_was);
+            restart_core1(ctx, k32s_reborn as *const () as u32);
         }
     }
 }

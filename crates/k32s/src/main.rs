@@ -1,4 +1,5 @@
 mod api;
+mod build;
 mod client;
 mod cluster;
 mod flash;
@@ -35,6 +36,13 @@ enum Command {
         port: u16,
         #[arg(long, help = "Folder for the database [default: ~/.k32s]")]
         data: Option<PathBuf>,
+    },
+    #[command(about = "Build an ESP-IDF project as a trusted workload")]
+    Build {
+        #[arg(default_value = ".", help = "Folder of the ESP-IDF project")]
+        project: PathBuf,
+        #[arg(long, default_value = "agent", help = "Folder with the agent's source")]
+        agent: PathBuf,
     },
     #[command(about = "Create or update workloads from a manifest")]
     Apply {
@@ -125,7 +133,7 @@ fn get_nodes(client: &Client) -> Result<()> {
             n.status.node.clone(),
             format!("{:?}", n.state),
             n.status.chip.clone(),
-            format!("{}/{}", used.slots, cap.slots),
+            format!("{}/{}", used.slots + used.trusted, cap.slots + n.status.allow_trusted as u32),
             format!("{}m/{}m", used.cpu, cap.cpu),
             format!("{}Ki/{}Ki", used.memory / 1024, cap.memory / 1024),
             format!("{}Ki/{}Ki", used.flash / 1024, cap.flash / 1024),
@@ -140,7 +148,11 @@ fn describe(client: &Client, name: &str) -> Result<()> {
     if let Some(WorkloadView { workload: w, instances }) = client.workloads()?.into_iter().find(|v| v.workload.name == name) {
         println!("Name:      {}\nKind:      {:?}\nReplicas:  {}\nRestart:   {:?}", w.name, w.kind, w.replicas, w.restart);
         println!("Image:     {} ({} KB)", &w.image[..12], w.size.div_ceil(1024));
+        println!("Mode:      {}", format!("{:?}", w.mode).to_lowercase());
         println!("CPU:       {}m requested, {}m limit\nMemory:    {}Ki", w.cpu_request, w.cpu_limit, w.memory / 1024);
+        if w.sram > 0 {
+            println!("SRAM:      {}Ki", w.sram / 1024);
+        }
         println!("GPIO:      {}\nArgument:  {}", if w.gpio.is_empty() { "none".into() } else { format!("{:?}", w.gpio) }, w.arg);
         for i in instances {
             println!("\n{}: {:?} on {}", i.name(), i.phase, i.node.as_deref().unwrap_or("no node"));
@@ -156,6 +168,8 @@ fn describe(client: &Client, name: &str) -> Result<()> {
     }
     println!("Uptime:     {} s\nLast seen:  {}", n.status.uptime_ms / 1000, last_seen(&n));
     println!("Isolation:  protects against buggy workloads, not hostile ones");
+    println!("Trusted:    {}", if n.status.allow_trusted { "allowed, and not isolated" } else { "not allowed" });
+    println!("Agent:      {}", dash(&n.status.agent.map(String::from).unwrap_or_default()));
     println!("Workloads:");
     for i in client.workloads()?.into_iter().flat_map(|w| w.instances).filter(|i| i.node.as_deref() == Some(name)) {
         println!("  {} ({:?})", i.name(), i.phase);
@@ -191,6 +205,7 @@ fn main() -> Result<()> {
             let home = || Ok::<_, anyhow::Error>(PathBuf::from(std::env::var_os("HOME").context("HOME isn't set")?).join(".k32s"));
             server::run(&data.map_or_else(home, Ok)?, port)
         }
+        Command::Build { project, agent } => build::run(&project, &agent),
         Command::Apply { file } => {
             for parsed in manifest::load(&file)? {
                 let applied = client.apply(&parsed.workload, parsed.elf)?;

@@ -76,6 +76,13 @@ impl Network {
     }
 
     pub fn find_server(&self, config: &NodeConfig) -> Option<String> {
-        node::discover(SEARCH).or_else(|| config.server.clone())
+        if let Some(address) = node::discover(SEARCH) {
+            log::info!("found k32s via mDNS at {address}");
+            return Some(address);
+        }
+        if let Some(address) = &config.server {
+            log::warn!("mDNS timed out, using configured server {address}");
+        }
+        config.server.clone()
     }
 }

@@ -26,10 +26,13 @@ The board needs a 2.4 GHz network. It must be the network the laptop is on, with
 | `ssid` | Network name |
 | `password` | Network password, empty for an open network |
 | `server` | Optional `ip:port`, used when the board can't find the server by itself |
+| `allow_trusted` | Optional. `true` lets the board run [trusted apps](trusted.md), which aren't isolated |
 
 The settings are stored unencrypted in the board's flash.
 
-To see what the board is doing, open its serial port at 115200 baud. It logs when it joins the network, connects to the server, and downloads an image.
+For automatic discovery, leave `server` out of `node.toml`. On macOS, look for `Bonjour registered _k32s._tcp.local` in the server log. The board's serial log at 115200 baud shows `found k32s via mDNS` followed by `connected to`. If it uses a configured fallback, the log says so.
+
+When upgrading from a version that only read the mDNS answer section, update both the server and the agent. Older agents miss the port in Bonjour's additional records. Flashing the agent replaces the board's settings with those in `node.toml`, so check `allow_trusted` before flashing.
 
 After a reset the router may refuse the board once, because it still remembers the old connection. The board tries again after 2 seconds and is usually back within about 10.
 
@@ -50,6 +53,7 @@ cargo run --release -p k32s -- apply -f workloads/blinky.yaml
 | `k32s describe <name>` | One workload or node in detail |
 | `k32s logs <name> [-f]` | Its log, optionally following |
 | `k32s delete <name>` | Stop and remove it |
+| `k32s build <project>` | Build an existing ESP-IDF project as a [trusted app](trusted.md) |
 | `k32s node forget <name>` | Remove a board that is gone for good |
 
 Boards ask for changes every 5 seconds, so a new workload takes about 5 to 10 seconds to show as running.
@@ -74,10 +78,12 @@ arg: 12
 |---|---|
 | `kind` | `Service` runs forever, `Job` runs until it exits with code 0 |
 | `image` | ELF file, relative to the manifest |
+| `mode` | `untrusted` (default, isolated) or `trusted`. See [trusted.md](trusted.md) |
 | `restart` | `Always`, `OnFailure` or `Never`. Default: `Always` for a Service, `OnFailure` for a Job |
 | `requests.cpu` | Guaranteed share of the core, in thousandths |
 | `limits.cpu` | Most it can use. Default: the whole core |
 | `limits.memory` | RAM, in steps of 32 KB up to 2 MB. Default: 64 KB |
+| `limits.sram` | Internal RAM, only for trusted apps |
 | `grants.gpio` | Pins it may use. No two workloads on a board can share a pin |
 | `arg` | A number the workload reads with `k32s_sdk::arg()` |
 

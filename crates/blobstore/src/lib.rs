@@ -220,7 +220,7 @@ pub fn digest(data: &[u8]) -> Digest {
     Sha256::digest(data).into()
 }
 
-pub fn to_hex(digest: &Digest) -> String {
+pub fn to_hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 

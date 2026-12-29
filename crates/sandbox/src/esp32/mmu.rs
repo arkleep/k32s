@@ -47,7 +47,7 @@ pub const fn rodata_entry(pid: u32) -> u32 {
 pub const fn ram_entry(pid: u32) -> u32 {
     1024 + pid * 128
 }
-const KERNEL_RAM_ENTRY: u32 = 1152;
+pub const KERNEL_RAM_ENTRY: u32 = 1152;
 
 #[link_section = ".iram1.k32s_mmu"]
 #[inline(never)]

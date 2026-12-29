@@ -1,7 +1,10 @@
 #![no_std]
-#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
+#![cfg_attr(all(target_arch = "xtensa", feature = "esp32"), feature(asm_experimental_arch))]
 
 use loader::{Layout, Plan};
+
+#[cfg(any(test, feature = "esp32s3"))]
+pub mod esp32s3;
 
 #[cfg(all(feature = "esp32", target_arch = "xtensa"))]
 pub mod esp32;
@@ -41,4 +44,30 @@ pub trait Sandbox: Sized {
     fn cycles(&self) -> u32;
     fn args(&self) -> Args;
     fn set_result(&mut self, value: u32);
+}
+
+#[cfg(any(test, all(feature = "esp32", target_arch = "xtensa")))]
+#[inline(always)]
+fn park_confirmed(attempts: u32, mut in_kernel: impl FnMut() -> bool) -> bool {
+    for _ in 0..attempts {
+        if in_kernel() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_requires_confirmation_that_user_execution_stopped() {
+        let mut checks = 0;
+        assert!(park_confirmed(3, || {
+            checks += 1;
+            checks == 3
+        }));
+        assert!(!park_confirmed(3, || false));
+    }
 }

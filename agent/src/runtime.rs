@@ -1,7 +1,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -9,16 +8,17 @@ use std::time::Duration;
 use blobstore::{Blob, Digest, Store};
 use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys;
-use node::{Band, Image, Link, LogBuffer, Outcome, Runtime, Throttle};
-use proto::{Stored, WorkloadSpec};
+use node::trusted::ISOLATED_BURST as BURST_PRIORITY;
+use node::{Band, Image, Link, LogBuffer, Outcome, Past, Runtime, Throttle, Tries};
+use proto::{Mode, Stored, WorkloadSpec};
 use sandbox::{Fault, Sandbox};
 
 use crate::flash::Partition;
-use crate::workload::{self, now_us, End, Host, Step, REFUSED};
+use crate::queue::Queue;
+use crate::trusted::{self, App};
+use crate::workload::{self, now_us, End, Host, Step, AGENT_PRIORITY, GUARANTEED_PRIORITY, REFUSED};
 
 pub const SLOTS: usize = 6;
-const GUARANTEED_PRIORITY: u32 = 5;
-const BURST_PRIORITY: u32 = 4;
 const LONGEST_OVERHEAD_US: u64 = 100;
 
 pub type Address = Arc<Mutex<Option<String>>>;
@@ -29,25 +29,30 @@ struct Job {
     blob: Blob,
     log: Arc<Mutex<LogBuffer>>,
     shared: Arc<Shared>,
-    started: Sender<Result<(), String>>,
+    started: Queue<Result<(), String>>,
 }
 
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
-    cpu_us: AtomicU32,
+    cpu_us: Arc<AtomicU32>,
     outcome: Mutex<Option<Outcome>>,
 }
 
+enum Execution {
+    Isolated(usize),
+    Trusted(App),
+}
+
 pub struct Run {
+    execution: Execution,
     shared: Arc<Shared>,
-    worker: usize,
     blob: Blob,
     cpu: Cell<(u32, u64)>,
 }
 
 struct Worker {
-    jobs: Sender<Job>,
+    jobs: Queue<Job>,
     thread: Thread,
     busy: bool,
 }
@@ -60,26 +65,42 @@ struct Pulls {
 }
 
 pub struct Board {
+    partition: Partition,
+    allow_trusted: bool,
+    last: Option<node::recovery::Saved>,
     store: SharedStore,
     workers: Vec<Worker>,
     pulls: Arc<Mutex<Pulls>>,
-    puller: Sender<(Digest, u32)>,
+    puller: Queue<(Digest, u32)>,
 }
 
 impl Board {
-    pub fn new(partition: Partition, server: Address) -> Self {
+    pub fn new(partition: Partition, server: Address, allow_trusted: bool, last: Option<node::recovery::Saved>) -> Self {
         let store = Arc::new(Mutex::new(Store::open(partition).expect("read the blob store")));
         let workers = (0..SLOTS).map(|_| {
-            let (jobs, inbox) = channel();
+            let jobs = Queue::default();
+            let inbox = jobs.clone();
             let handle = workload::spawn(c"workload", move || work(partition, inbox));
             Worker { jobs, thread: handle.thread().clone(), busy: false }
         });
         let workers = workers.collect();
         let pulls: Arc<Mutex<Pulls>> = Arc::default();
-        let (puller, inbox) = channel();
+        let puller = Queue::default();
+        let inbox = puller.clone();
         let (their_store, their_pulls) = (store.clone(), pulls.clone());
-        workload::spawn_on(Core::Core0, c"pull", 10240, move || pull_all(their_store, their_pulls, server, inbox));
-        Board { store, workers, pulls, puller }
+        workload::spawn_on(Core::Core0, AGENT_PRIORITY, c"pull", 10240, move || pull_all(their_store, their_pulls, server, inbox));
+        Board { partition, allow_trusted, last, store, workers, pulls, puller }
+    }
+
+    fn isolate(&mut self, blob: Blob, spec: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>, shared: Arc<Shared>) -> Result<Execution, String> {
+        let index = self.workers.iter().position(|w| !w.busy).ok_or("all workload slots are in use")?;
+        let answer = Queue::default();
+        let started = answer.clone();
+        let job = Job { spec: spec.clone(), blob, log, shared, started };
+        self.workers[index].jobs.send(job);
+        answer.recv()?;
+        self.workers[index].busy = true;
+        Ok(Execution::Isolated(index))
     }
 
     pub fn flash_capacity(&self) -> u32 {
@@ -115,40 +136,51 @@ impl Runtime for Board {
             return Image::Pulling;
         }
         pulls.busy = Some(digest);
-        self.puller.send((digest, spec.size)).expect("puller is gone");
+        self.puller.send((digest, spec.size));
         Image::Pulling
     }
 
-    fn start(&mut self, spec: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>) -> Result<Run, String> {
-        let index = self.workers.iter().position(|w| !w.busy).ok_or("all workload slots are in use")?;
+    fn recall(&mut self, spec: &WorkloadSpec) -> Option<Past> {
+        node::recovery::recall(spec, &mut self.last)
+    }
+
+    fn start(&mut self, spec: &WorkloadSpec, log: Arc<Mutex<LogBuffer>>, tries: Tries) -> Result<Run, String> {
         let digest = blobstore::from_hex(&spec.image).ok_or("bad image name")?;
+        if spec.mode == Mode::Trusted && !self.allow_trusted {
+            return Err("this node doesn't allow trusted workloads".into());
+        }
         let blob = self.store.lock().unwrap().hold(&digest).ok_or("the image is gone")?;
-        let shared: Arc<Shared> = Arc::default();
-        let (started, answer) = channel();
-        let job = Job { spec: spec.clone(), blob, log, shared: shared.clone(), started };
-        self.workers[index].jobs.send(job).expect("worker is gone");
-        match answer.recv().expect("worker is gone") {
-            Ok(()) => {
-                self.workers[index].busy = true;
-                Ok(Run { shared, worker: index, blob, cpu: Cell::default() })
+        let shared = Arc::new(Shared::default());
+        let started = match spec.mode {
+            Mode::Trusted => trusted::start(self.partition, &blob, spec, log, tries, shared.cpu_us.clone()).map(Execution::Trusted),
+            Mode::Untrusted => self.isolate(blob, spec, log, shared.clone()),
+        };
+        if started.is_err() {
+            self.store.lock().unwrap().release(&blob);
+        }
+        started.map(|execution| Run { execution, shared, blob, cpu: Cell::default() })
+    }
+
+    fn outcome(&mut self, run: &mut Run) -> Option<Outcome> {
+        match &mut run.execution {
+            Execution::Trusted(app) => {
+                app.tick(run.shared.stop.load(Relaxed));
+                None
             }
-            Err(reason) => {
-                self.store.lock().unwrap().release(&blob);
-                Err(reason)
+            Execution::Isolated(worker) => {
+                let outcome = run.shared.outcome.lock().unwrap().take()?;
+                self.workers[*worker].busy = false;
+                self.store.lock().unwrap().release(&run.blob);
+                Some(outcome)
             }
         }
     }
 
-    fn outcome(&mut self, run: &mut Run) -> Option<Outcome> {
-        let outcome = run.shared.outcome.lock().unwrap().take()?;
-        self.workers[run.worker].busy = false;
-        self.store.lock().unwrap().release(&run.blob);
-        Some(outcome)
-    }
-
     fn stop(&mut self, run: &mut Run) {
         run.shared.stop.store(true, Relaxed);
-        self.workers[run.worker].thread.unpark();
+        if let Execution::Isolated(worker) = run.execution {
+            self.workers[worker].thread.unpark();
+        }
     }
 
     fn cpu_us(&self, run: &Run) -> u64 {
@@ -160,8 +192,9 @@ impl Runtime for Board {
     }
 }
 
-fn work(partition: Partition, inbox: Receiver<Job>) {
-    for job in inbox {
+fn work(partition: Partition, inbox: Queue<Job>) {
+    loop {
+        let job = inbox.recv();
         let shared = job.shared.clone();
         let outcome = execute(partition, job);
         set_priority(GUARANTEED_PRIORITY);
@@ -177,17 +210,18 @@ fn set_priority(priority: u32) {
 
 fn execute(partition: Partition, job: Job) -> Option<Outcome> {
     let Job { spec, blob, log, shared, started } = job;
-    let loaded = partition.map(blob.offset, blob.size).map_err(|e| e.to_string()).and_then(|elf| {
-        workload::load(&elf, partition.address() + blob.offset, spec.memory).map_err(|e| format!("can't start: {e:?}"))
-    });
+    let loaded = partition
+        .map(blob.offset, blob.size)
+        .map_err(|e| e.to_string())
+        .and_then(|elf| workload::load(&elf, partition.address() + blob.offset, spec.memory).map_err(|e| format!("can't start: {e:?}")));
     let mut native = match loaded {
         Ok(native) => native,
         Err(reason) => {
-            let _ = started.send(Err(reason));
+            started.send(Err(reason));
             return None;
         }
     };
-    let _ = started.send(Ok(()));
+    started.send(Ok(()));
     let mut host = Granted { log, arg: spec.arg, granted: &spec.gpio, output: 0 };
     let mut throttle = Throttle::new(spec.cpu_request, spec.cpu_limit, now_us());
     let mut current = GUARANTEED_PRIORITY;
@@ -272,7 +306,11 @@ impl Host for Granted<'_> {
         let mode = if output { sys::gpio_mode_t_GPIO_MODE_INPUT_OUTPUT } else { sys::gpio_mode_t_GPIO_MODE_INPUT };
         let failed = unsafe { sys::gpio_reset_pin(pin as i32) != 0 || sys::gpio_set_direction(pin as i32, mode) != 0 };
         self.output = self.output & !(1 << pin) | (output as u64) << pin;
-        if failed { REFUSED } else { 0 }
+        if failed {
+            REFUSED
+        } else {
+            0
+        }
     }
     fn pin_set(&mut self, pin: u32, high: bool) -> u32 {
         if !self.allowed(pin) || self.output & 1 << pin == 0 {
@@ -295,8 +333,9 @@ impl Drop for Granted<'_> {
     }
 }
 
-fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox: Receiver<(Digest, u32)>) {
-    for (digest, size) in inbox {
+fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox: Queue<(Digest, u32)>) {
+    loop {
+        let (digest, size) = inbox.recv();
         let started = now_us();
         let result = pull(&store, &pulls, &server, digest, size);
         let mut pulls = pulls.lock().unwrap();
@@ -325,8 +364,7 @@ fn pull(store: &SharedStore, pulls: &Mutex<Pulls>, server: &Address, digest: Dig
         let unused = unused.ok_or_else(|| format!("no free gap of {} KB in flash", size.div_ceil(1024)))?;
         store.remove(&unused.digest).map_err(|e| e.to_string())?;
     };
-    Link::new(&address).download(&blobstore::to_hex(&digest), |part| {
-        store.lock().unwrap().write(&mut upload, part).map_err(|e| format!("{e:?}"))
-    })?;
+    Link::new(&address)
+        .download(&blobstore::to_hex(&digest), |part| store.lock().unwrap().write(&mut upload, part).map_err(|e| format!("{e:?}")))?;
     store.lock().unwrap().commit(upload).map(drop).map_err(|e| format!("{e:?}"))
 }

@@ -1,6 +1,7 @@
+#![cfg_attr(not(feature = "selftest"), feature(asm_experimental_arch))]
+
 #[cfg(not(feature = "selftest"))]
 mod agent;
-#[cfg(not(feature = "selftest"))]
 mod flash;
 #[cfg(not(any(feature = "selftest", feature = "usblink")))]
 #[path = "wifi.rs"]
@@ -9,9 +10,13 @@ mod network;
 #[path = "usblink.rs"]
 mod network;
 #[cfg(not(feature = "selftest"))]
+mod queue;
+#[cfg(not(feature = "selftest"))]
 mod runtime;
 #[cfg(feature = "selftest")]
 mod selftest;
+#[cfg(not(feature = "selftest"))]
+mod trusted;
 mod workload;
 
 fn main() {

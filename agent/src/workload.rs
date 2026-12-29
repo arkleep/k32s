@@ -78,7 +78,7 @@ fn syscall(workload: &mut Native, host: &mut impl Host) -> Step {
 
 fn log_text(args: &Args) -> ([u8; 32], usize) {
     let mut bytes = [0; 32];
-    for (to, word) in bytes.chunks_exact_mut(4).zip(&args[2..]) {
+    for (to, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&args[2..]) {
         to.copy_from_slice(&word.to_le_bytes());
     }
     (bytes, (args[1] as usize).min(32))
@@ -107,19 +107,34 @@ pub fn run(workload: &mut Native, host: &mut impl Host) -> End {
     }
 }
 
+pub const GUARANTEED_PRIORITY: u32 = 12;
+#[cfg(not(feature = "selftest"))]
+pub const AGENT_PRIORITY: u32 = 5;
+
 pub fn spawn<T: Send + 'static>(name: &'static CStr, f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
-    spawn_on(Core::Core1, name, 6144, f)
+    spawn_on(Core::Core1, GUARANTEED_PRIORITY, name, 6144, f)
 }
 
 pub fn spawn_on<T: Send + 'static>(
     core: Core,
+    priority: u32,
     name: &'static CStr,
     stack: usize,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> JoinHandle<T> {
-    let config = ThreadSpawnConfiguration { name: Some(name), pin_to_core: Some(core), ..Default::default() };
+    try_spawn_on(core, priority, name, stack, f).expect("no memory for a thread")
+}
+
+pub fn try_spawn_on<T: Send + 'static>(
+    core: Core,
+    priority: u32,
+    name: &'static CStr,
+    stack: usize,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<JoinHandle<T>> {
+    let config = ThreadSpawnConfiguration { name: Some(name), pin_to_core: Some(core), priority: priority as _, ..Default::default() };
     config.set().expect("thread config");
-    let thread = thread::Builder::new().stack_size(stack).spawn(f).expect("no memory for a thread");
+    let thread = thread::Builder::new().stack_size(stack).spawn(f);
     ThreadSpawnConfiguration::default().set().expect("thread config");
     thread
 }
