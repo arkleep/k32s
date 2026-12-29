@@ -2,65 +2,11 @@
 
 k32s runs native workloads on ESP32 boards. Flash each board over USB once, then deploy and update workloads over Wi-Fi.
 
-`k32s apply` reads a YAML manifest and sends the workload description and ELF executable to a Rust server on your laptop. The server stores cluster state in SQLite. It selects a board with enough CPU time, memory, flash space, and free GPIO pins.
-
-The agent on each board uses multicast DNS (mDNS) to find the server. Each HTTP poll sends status, CPU use, and logs to the server. The server replies with the board's assignments. The agent downloads missing executables and starts the assigned workloads. They keep running if the laptop goes offline.
-
-**Anyone who can reach the server can deploy code.** The server uses plain HTTP without authentication. Run it on a network you trust.
-
-## What runs on a board
-
-By default, the agent restarts a `Service` whenever it exits. A `Job` runs to completion. The agent retries it only if it fails.
-
-| | Isolated workloads | Trusted applications |
-|---|---|---|
-| Manifest mode | `untrusted` by default | `trusted` requires `allow_trusted = true` on the board |
-| Build | Write `no_std` Rust with the [k32s SDK](sdk/src/lib.rs). | Rebuild an existing ESP-IDF project with `k32s build`. |
-| Access | Workloads use system calls and the GPIO pins you grant. | Applications have full access to the board, including Wi-Fi credentials. |
-| Capacity | Up to six per board | One per board alongside the isolated workloads |
-| Crash recovery | The agent can restart the affected workload on its own. | A crash reboots the board and interrupts every workload. |
-
-The sandbox limits the damage a bug can cause. It cannot safely contain hostile code. Leave trusted mode disabled unless you control the applications on the board.
-
-## How a deployment works
-
-```mermaid
-sequenceDiagram
-    participant CLI as k32s CLI
-    participant Server as k32s server
-    participant DNS as mDNS responder
-    participant Board as ESP32 agent
-
-    Server->>DNS: Advertise _k32s._tcp.local. on port 6532
-    Board->>DNS: Query _k32s._tcp.local. over multicast
-    DNS-->>Board: Reply directly with the service port
-    Board->>Server: POST /v1/poll with board capacity
-    Server-->>Board: No workloads assigned
-
-    CLI->>Server: POST /v1/images with the steady executable
-    Server-->>CLI: Image digest
-    CLI->>Server: POST /v1/workloads with the service description
-    Server->>Server: Assign steady-0 to the board
-    Server-->>CLI: Created
-
-    Board->>Server: POST /v1/poll with board status
-    Server-->>Board: Run steady-0
-    opt Image missing from flash
-        Board->>Server: GET /v1/images/{digest}
-        Server-->>Board: ELF executable
-        Board->>Board: Write to flash and verify the digest
-    end
-    Board->>Board: Start steady-0
-
-    loop Every five seconds by default
-        Board->>Server: POST /v1/poll with status, CPU use and logs
-        Server-->>Board: Current assignments and next poll interval
-    end
-```
-
 ## Quick start
 
 Deploy [`steady`](workloads/steady/src/main.rs) to check memory and CPU registers on the board. It prints a progress line every 50 rounds and needs no external wiring.
+
+**Anyone who can reach the server can deploy code.** The server uses plain HTTP without authentication. Run it on a network you trust.
 
 ### 1. Build the server and workloads
 
@@ -150,6 +96,60 @@ Edit the manifest and apply it again to update the service. Inspect the result w
 ```sh
 k32s describe steady
 k32s delete steady
+```
+
+## What runs on a board
+
+By default, the agent restarts a `Service` whenever it exits. A `Job` runs to completion. The agent retries it only if it fails.
+
+| | Isolated workloads | Trusted applications |
+|---|---|---|
+| Manifest mode | `untrusted` by default | `trusted` requires `allow_trusted = true` on the board |
+| Build | Write `no_std` Rust with the [k32s SDK](sdk/src/lib.rs). | Rebuild an existing ESP-IDF project with `k32s build`. |
+| Access | Workloads use system calls and the GPIO pins you grant. | Applications have full access to the board, including Wi-Fi credentials. |
+| Capacity | Up to six per board | One per board alongside the isolated workloads |
+| Crash recovery | The agent can restart the affected workload on its own. | A crash reboots the board and interrupts every workload. |
+
+The sandbox limits the damage a bug can cause. It cannot safely contain hostile code. Leave trusted mode disabled unless you control the applications on the board.
+
+## How a deployment works
+
+`k32s apply` reads a YAML manifest and sends the workload description and ELF executable to a Rust server on your laptop. The server stores cluster state in SQLite. It selects a board with enough CPU time, memory, flash space, and free GPIO pins.
+
+The agent on each board uses multicast DNS (mDNS) to find the server. Each HTTP poll sends status, CPU use, and logs to the server. The server replies with the board's assignments. The agent downloads missing executables and starts the assigned workloads. They keep running if the laptop goes offline.
+
+```mermaid
+sequenceDiagram
+    participant CLI as k32s CLI
+    participant Server as k32s server
+    participant DNS as mDNS responder
+    participant Board as ESP32 agent
+
+    Server->>DNS: Advertise _k32s._tcp.local. on port 6532
+    Board->>DNS: Query _k32s._tcp.local. over multicast
+    DNS-->>Board: Reply directly with the service port
+    Board->>Server: POST /v1/poll with board capacity
+    Server-->>Board: No workloads assigned
+
+    CLI->>Server: POST /v1/images with the steady executable
+    Server-->>CLI: Image digest
+    CLI->>Server: POST /v1/workloads with the service description
+    Server->>Server: Assign steady-0 to the board
+    Server-->>CLI: Created
+
+    Board->>Server: POST /v1/poll with board status
+    Server-->>Board: Run steady-0
+    opt Image missing from flash
+        Board->>Server: GET /v1/images/{digest}
+        Server-->>Board: ELF executable
+        Board->>Board: Write to flash and verify the digest
+    end
+    Board->>Board: Start steady-0
+
+    loop Every five seconds by default
+        Board->>Server: POST /v1/poll with status, CPU use and logs
+        Server-->>Board: Current assignments and next poll interval
+    end
 ```
 
 ## Discovery and troubleshooting
