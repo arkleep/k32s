@@ -235,7 +235,6 @@ k32s_drop:
     rsr.misc3 a1
     rfi     5
     .align  4
-    // Fail assembly if vectors grow into the program area.
     .org    k32s_vectors + {vector_bytes}
 k32s_vectors_end:
     "#,

@@ -31,7 +31,6 @@ pub const ESP32: Layout = Layout {
     rodata: Window { start: 0x3F40_0000, len: 16 * FLASH_PAGE },
     data: Window { start: 0x3FA0_0000, len: 0x20_0000 },
 };
-// The low 0x500 bytes of the sandbox IRAM page belong to the vectors.
 pub const IRAM_CODE: Window = Window { start: 0x4009_E500, len: 0x1B00 };
 const ESP32_PACKED: Layout = Layout {
     code: IRAM_CODE,
@@ -178,8 +177,6 @@ pub fn plan(elf: &[u8], layout: &Layout) -> Result<Plan, Error> {
         return Err(Error::NotExecutable);
     }
     let entry = u32_at(elf, 24)?;
-    // Packed images have no user flash mappings. Select one layout for
-    // the whole image so mixed IRAM/flash program headers cannot sneak in.
     let layout = if layout.code == ESP32.code && IRAM_CODE.holds(entry, 1) { &ESP32_PACKED } else { layout };
     let table = u32_at(elf, 28)?;
     let empty = Segment { kind: Kind::Data, vaddr: 0, offset: 0, file_len: 0, mem_len: 0 };

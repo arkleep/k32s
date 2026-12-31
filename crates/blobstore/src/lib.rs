@@ -119,8 +119,6 @@ impl<F: Flash> Store<F> {
         }
     }
 
-    /// Retain the requested images in physical order and close all holes.
-    /// The caller serializes this with uploads. A live mapping must stay put.
     pub fn compact(&mut self, keep: &[Digest]) -> Result<(), Error<F::Error>> {
         if let Some(m) = self.moving {
             if keep.contains(&m.source.digest) {
@@ -129,8 +127,6 @@ impl<F: Flash> Store<F> {
                 self.save(self.entries.clone(), None)?;
             }
         }
-        // Grow from opposite ends. There is one free extent in the middle,
-        // with no alignment gaps even when XIP and packed pulls alternate.
         let mut retained = Vec::with_capacity(self.entries.len());
         let mut moves = Vec::new();
         let mut low = HEADER;
@@ -159,7 +155,6 @@ impl<F: Flash> Store<F> {
         if moves.iter().any(|(b, _)| self.held.contains(b)) {
             return Err(Error::InUse);
         }
-        // Unpublish obsolete images before overwriting any of their sectors.
         if retained.len() != self.entries.len() {
             self.save(retained, None)?;
         }
@@ -170,8 +165,6 @@ impl<F: Flash> Store<F> {
     }
 
     fn erase_padding(&mut self, blob: Blob) -> Result<(), F::Error> {
-        // A later XIP allocation can reuse an area that held several packed
-        // images. Do not expose their residual bytes in its final MMU page.
         let from = blob.offset + blob.size.next_multiple_of(SECTOR);
         if from < blob.end() {
             self.flash.erase(from, blob.end() - from)?;
@@ -186,8 +179,6 @@ impl<F: Flash> Store<F> {
         let mut sector = vec![0; SECTOR as usize];
         let span = blob.size.next_multiple_of(SECTOR);
         let gap = m.source.offset.abs_diff(m.target);
-        // As with memmove, copy away from the destination. Checkpoint before
-        // overwriting any source bytes needed to retry the current batch.
         while m.copied < span {
             let at = if blob.packed { span - m.copied - SECTOR } else { m.copied };
             let part = &mut sector[..(blob.size - at).min(SECTOR) as usize];
@@ -201,7 +192,6 @@ impl<F: Flash> Store<F> {
         }
         self.erase_padding(blob)?;
         if !self.verified(blob)? {
-            // Leave a corrupt image out of the directory so it can be pulled again.
             self.save(others, None)?;
             return Err(Error::WrongHash);
         }
@@ -284,16 +274,12 @@ impl<F: Flash> Store<F> {
     }
 }
 
-// Completed directories keep the original wire format. During an overlapping
-// move the final record is the source, followed by the target and progress.
 fn encode(sequence: u32, entries: &[Blob], moving: Option<Move>) -> Vec<u8> {
     let magic = if moving.is_some() { MOVING } else { MAGIC };
     let count = entries.len() as u32 + u32::from(moving.is_some());
     let mut out: Vec<u8> = [magic, sequence, count].iter().flat_map(|w| w.to_le_bytes()).collect();
     for e in entries.iter().chain(moving.iter().map(|m| &m.source)) {
         out.extend(e.digest);
-        // Offsets are sector aligned. Bit zero tags RAM-loaded images,
-        // leaving existing XIP records byte-for-byte compatible.
         out.extend((e.offset | u32::from(e.packed)).to_le_bytes());
         out.extend(e.size.to_le_bytes());
     }
@@ -533,8 +519,6 @@ mod tests {
         }
         let new = content(5, 3 * PAGE as usize);
         assert_eq!(put(&mut store, &new), Err(Error::NoSpace));
-        // Older directories list images in upload order, which can differ
-        // from the physical layout after reusing a hole.
         let mut entries = store.blobs().to_vec();
         entries.reverse();
         store.save(entries, None).unwrap();
@@ -549,7 +533,7 @@ mod tests {
         check(&mut store, &d, 4 * PAGE);
         check(&mut store, &new, 6 * PAGE);
         *ram.budget.borrow_mut() = 0;
-        store.compact(&keep).unwrap(); // No erase or write for an already packed deployment.
+        store.compact(&keep).unwrap();
     }
 
     #[test]
@@ -566,7 +550,6 @@ mod tests {
         assert_eq!(store.compact(&[second.digest]), Err(Error::InUse));
         check(&mut store, &a, PAGE);
         check(&mut store, &b, 2 * PAGE);
-        // A reboot clears all mappings. An unmoved prefix can stay mapped.
         let mut store = Store::open(ram).unwrap();
         store.compact(&[second.digest]).unwrap();
         check(&mut store, &b, PAGE);
@@ -586,7 +569,6 @@ mod tests {
         }
         let keep = [&b, &c].map(|data| digest(data));
         let initial = ram.bytes.borrow().clone();
-        // One budget unit per erased sector and per written byte.
         let prune = 1 + 16 + 2 * ENTRY;
         let checkpoint = prune + 8;
         let page = PAGE as usize + (PAGE / SECTOR) as usize;

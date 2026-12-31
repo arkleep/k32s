@@ -101,7 +101,6 @@ fn unmap(pid: u32) {
 pub struct Esp32 {
     slot: usize,
     _pages: Pages,
-    // Kernel-owned, word-aligned backing for Context::code.
     _code: Option<Box<[u32]>>,
 }
 
@@ -213,7 +212,6 @@ impl Sandbox for Esp32 {
         } else {
             None
         };
-        // Never install a shared physical page in a workload's MMU table.
         const INVALID: u32 = 1 << 8;
         let own = if code.is_some() { INVALID } else { flash_offset / FLASH_PAGE };
         map([
