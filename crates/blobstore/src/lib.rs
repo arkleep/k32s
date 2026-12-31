@@ -1,11 +1,13 @@
 use sha2::{Digest as _, Sha256};
 
-pub const SLOT: u32 = 0x1_0000;
+// Both ESP32 loaders execute directly from page-aligned flash.
+pub const PAGE: u32 = 0x1_0000;
 pub const SECTOR: u32 = 0x1000;
-const HEADER: u32 = SLOT;
+const HEADER: u32 = PAGE;
 const MAGIC: u32 = 0x6B33_3273;
+const MOVING: u32 = 0x6B33_3274;
 const ENTRY: usize = 40;
-const MAX_ENTRIES: usize = (SECTOR as usize - 16) / ENTRY;
+const MAX_ENTRIES: usize = (SECTOR as usize - 24) / ENTRY;
 
 pub type Digest = [u8; 32];
 
@@ -21,6 +23,7 @@ pub trait Flash {
 pub enum Error<E> {
     Flash(E),
     NoSpace,
+    InUse,
     TooLong,
     WrongLength,
     WrongHash,
@@ -39,7 +42,7 @@ pub struct Blob {
 }
 impl Blob {
     fn end(&self) -> u32 {
-        self.offset + self.size.div_ceil(SLOT).max(1) * SLOT
+        self.offset + self.size.div_ceil(PAGE).max(1) * PAGE
     }
 }
 
@@ -48,27 +51,44 @@ pub struct Upload {
     written: u32,
 }
 
+// Only the prefix [0, copied) is authoritative at target. The remaining
+// bytes are still at source. Never expose a split image to the loader.
+#[derive(Clone, Copy)]
+struct Move {
+    source: Blob,
+    target: u32,
+    copied: u32,
+}
+
+#[derive(Default)]
+struct Directory {
+    sequence: u32,
+    entries: Vec<Blob>,
+    moving: Option<Move>,
+}
+
 pub struct Store<F> {
     flash: F,
     sequence: u32,
     entries: Vec<Blob>,
+    moving: Option<Move>,
     held: Vec<Blob>,
 }
 
 impl<F: Flash> Store<F> {
     pub fn open(mut flash: F) -> Result<Self, F::Error> {
-        let mut best: Option<(u32, Vec<Blob>)> = None;
+        let mut best: Option<Directory> = None;
         for copy in 0..2 {
             let mut sector = vec![0; SECTOR as usize];
             flash.read(copy * SECTOR, &mut sector)?;
             if let Some(found) = decode(&sector, flash.size()) {
-                if best.as_ref().is_none_or(|(sequence, _)| found.0.wrapping_sub(*sequence) as i32 > 0) {
+                if best.as_ref().is_none_or(|dir| found.sequence.wrapping_sub(dir.sequence) as i32 > 0) {
                     best = Some(found);
                 }
             }
         }
-        let (sequence, entries) = best.unwrap_or_default();
-        Ok(Store { flash, sequence, entries, held: Vec::new() })
+        let Directory { sequence, entries, moving } = best.unwrap_or_default();
+        Ok(Store { flash, sequence, entries, moving, held: Vec::new() })
     }
 
     pub fn blobs(&self) -> &[Blob] {
@@ -80,7 +100,7 @@ impl<F: Flash> Store<F> {
     }
 
     pub fn capacity(&self) -> u32 {
-        self.flash.size() / SLOT * SLOT - HEADER
+        (self.flash.size() / PAGE * PAGE).saturating_sub(HEADER)
     }
 
     pub fn hold(&mut self, digest: &Digest) -> Option<Blob> {
@@ -95,33 +115,84 @@ impl<F: Flash> Store<F> {
         }
     }
 
-    pub fn largest_gap(&self, keep: &[Digest]) -> u32 {
-        let kept = self.entries.iter().filter(|b| keep.contains(&b.digest));
-        self.gaps(kept).into_iter().map(|(from, to)| to - from).max().unwrap_or(0)
+    /// Retain the requested images in physical order and close all holes.
+    /// The caller serializes this with uploads. A live mapping must stay put.
+    pub fn compact(&mut self, keep: &[Digest]) -> Result<(), Error<F::Error>> {
+        if let Some(m) = self.moving {
+            if keep.contains(&m.source.digest) {
+                self.relocate(m)?;
+            } else {
+                self.save(self.entries.clone(), None)?;
+            }
+        }
+        let mut retained = Vec::with_capacity(self.entries.len());
+        let mut next = HEADER;
+        for blob in &self.entries {
+            let wanted = keep.contains(&blob.digest);
+            if (!wanted || blob.offset != next) && self.held.contains(blob) {
+                return Err(Error::InUse);
+            }
+            if wanted {
+                retained.push(*blob);
+                next += blob.end() - blob.offset;
+            }
+        }
+        // Unpublish obsolete images before overwriting any of their sectors.
+        if retained.len() != self.entries.len() {
+            self.save(retained, None)?;
+        }
+        let mut target = HEADER;
+        for i in 0..self.entries.len() {
+            let source = self.entries[i];
+            if source.offset != target {
+                self.relocate(Move { source, target, copied: 0 })?;
+            }
+            target = self.entries[i].end();
+        }
+        Ok(())
     }
 
-    fn gaps<'a>(&'a self, kept: impl Iterator<Item = &'a Blob>) -> Vec<(u32, u32)> {
-        let mut taken: Vec<(u32, u32)> = kept.chain(&self.held).map(|b| (b.offset, b.end())).collect();
-        taken.sort();
-        let end = self.flash.size() / SLOT * SLOT;
-        taken.push((end, end));
-        let mut gaps = Vec::new();
-        let mut at = HEADER;
-        for (from, to) in taken {
-            if from > at {
-                gaps.push((at, from));
+    fn relocate(&mut self, mut m: Move) -> Result<(), Error<F::Error>> {
+        let blob = Blob { offset: m.target, ..m.source };
+        let mut others = self.entries.clone();
+        others.retain(|b| *b != m.source);
+        let mut upload = Upload { blob, written: m.copied };
+        let mut sector = vec![0; SECTOR as usize];
+        // Copy forward by at most the gap before checkpointing. Retrying
+        // this batch after a reset can never erase its own source.
+        let gap = m.source.offset - m.target;
+        while m.copied < blob.size {
+            let end = m.copied.saturating_add(gap).min(blob.size);
+            while upload.written < end {
+                let part = &mut sector[..(end - upload.written).min(SECTOR) as usize];
+                self.flash.read(m.source.offset + upload.written, part)?;
+                self.write(&mut upload, part)?;
             }
-            at = at.max(to);
+            m.copied = end;
+            if end < blob.size {
+                self.save(others.clone(), Some(m))?;
+            }
         }
-        gaps
+        if !self.verified(blob)? {
+            // Leave a corrupt image out of the directory so it can be pulled again.
+            self.save(others, None)?;
+            return Err(Error::WrongHash);
+        }
+        others.push(blob);
+        others.sort_unstable_by_key(|b| b.offset);
+        self.save(others, None)?;
+        Ok(())
     }
 
     pub fn begin(&self, digest: Digest, size: u32) -> Result<Upload, Error<F::Error>> {
-        let need = size.div_ceil(SLOT).max(1).checked_mul(SLOT).ok_or(Error::NoSpace)?;
-        if self.entries.len() == MAX_ENTRIES {
+        if self.moving.is_some() {
+            return Err(Error::InUse);
+        }
+        let offset = self.entries.last().map_or(HEADER, Blob::end);
+        let need = size.max(1).checked_next_multiple_of(PAGE).ok_or(Error::NoSpace)?;
+        if self.entries.len() >= MAX_ENTRIES || need > (HEADER + self.capacity()) - offset {
             return Err(Error::NoSpace);
         }
-        let (offset, _) = self.gaps(self.entries.iter()).into_iter().find(|(from, to)| to - from >= need).ok_or(Error::NoSpace)?;
         Ok(Upload { blob: Blob { digest, offset, size }, written: 0 })
     }
 
@@ -147,6 +218,16 @@ impl<F: Flash> Store<F> {
         if upload.written != blob.size {
             return Err(Error::WrongLength);
         }
+        if !self.verified(blob)? {
+            return Err(Error::WrongHash);
+        }
+        let mut entries = self.entries.clone();
+        entries.push(blob);
+        self.save(entries, None)?;
+        Ok(blob)
+    }
+
+    fn verified(&mut self, blob: Blob) -> Result<bool, F::Error> {
         let mut hash = Sha256::new();
         let mut buffer = [0; 1024];
         for at in (0..blob.size).step_by(buffer.len()) {
@@ -154,62 +235,88 @@ impl<F: Flash> Store<F> {
             self.flash.read(blob.offset + at, part)?;
             hash.update(part);
         }
-        if hash.finalize()[..] != blob.digest {
-            return Err(Error::WrongHash);
-        }
-        let mut entries = self.entries.clone();
-        entries.push(blob);
-        self.save(entries)?;
-        Ok(blob)
+        Ok(hash.finalize()[..] == blob.digest)
     }
 
-    pub fn remove(&mut self, digest: &Digest) -> Result<(), F::Error> {
-        let entries: Vec<Blob> = self.entries.iter().filter(|b| b.digest != *digest).copied().collect();
-        if entries.len() == self.entries.len() {
-            return Ok(());
-        }
-        self.save(entries)
-    }
-
-    fn save(&mut self, entries: Vec<Blob>) -> Result<(), F::Error> {
+    fn save(&mut self, entries: Vec<Blob>, moving: Option<Move>) -> Result<(), F::Error> {
         let sequence = self.sequence.wrapping_add(1);
         let at = sequence % 2 * SECTOR;
         self.flash.erase(at, SECTOR)?;
-        self.flash.write(at, &encode(sequence, &entries))?;
+        self.flash.write(at, &encode(sequence, &entries, moving))?;
         self.sequence = sequence;
         self.entries = entries;
+        self.moving = moving;
         Ok(())
     }
 }
 
-fn encode(sequence: u32, entries: &[Blob]) -> Vec<u8> {
-    let mut out: Vec<u8> = [MAGIC, sequence, entries.len() as u32].iter().flat_map(|w| w.to_le_bytes()).collect();
-    for e in entries {
+// Completed directories keep the original wire format. During an overlapping
+// move the final record is the source, followed by the target and progress.
+fn encode(sequence: u32, entries: &[Blob], moving: Option<Move>) -> Vec<u8> {
+    let magic = if moving.is_some() { MOVING } else { MAGIC };
+    let count = entries.len() as u32 + u32::from(moving.is_some());
+    let mut out: Vec<u8> = [magic, sequence, count].iter().flat_map(|w| w.to_le_bytes()).collect();
+    for e in entries.iter().chain(moving.iter().map(|m| &m.source)) {
         out.extend(e.digest);
         out.extend(e.offset.to_le_bytes());
         out.extend(e.size.to_le_bytes());
+    }
+    if let Some(m) = moving {
+        out.extend(m.target.to_le_bytes());
+        out.extend(m.copied.to_le_bytes());
     }
     out.extend(crc32(&out).to_le_bytes());
     out
 }
 
-fn decode(sector: &[u8], flash_size: u32) -> Option<(u32, Vec<Blob>)> {
+fn decode(sector: &[u8], flash_size: u32) -> Option<Directory> {
     let word = |at: usize| u32::from_le_bytes(sector[at..at + 4].try_into().unwrap());
     let count = word(8) as usize;
-    if word(0) != MAGIC || count > MAX_ENTRIES {
+    let moving = match word(0) {
+        MAGIC => false,
+        MOVING => true,
+        _ => return None,
+    };
+    if count > MAX_ENTRIES {
         return None;
     }
     let end = 12 + count * ENTRY;
-    if crc32(&sector[..end]) != word(end) {
+    let crc = end + if moving { 8 } else { 0 };
+    if crc + 4 > sector.len() || crc32(&sector[..crc]) != word(crc) {
         return None;
     }
-    let entries = (0..count).map(|i| {
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
         let at = 12 + i * ENTRY;
-        Blob { digest: sector[at..at + 32].try_into().unwrap(), offset: word(at + 32), size: word(at + 36) }
-    });
-    let entries: Vec<Blob> = entries.collect();
-    let valid = |b: &Blob| b.offset.is_multiple_of(SLOT) && b.offset >= HEADER && b.size <= flash_size && b.end() <= flash_size;
-    entries.iter().all(valid).then_some((word(4), entries))
+        let blob = Blob { digest: sector[at..at + 32].try_into().unwrap(), offset: word(at + 32), size: word(at + 36) };
+        let space = blob.size.max(1).checked_next_multiple_of(PAGE)?;
+        if !blob.offset.is_multiple_of(PAGE) || blob.offset < HEADER || blob.offset.checked_add(space)? > flash_size {
+            return None;
+        }
+        entries.push(blob);
+    }
+    let moving = if moving {
+        let source = entries.pop()?;
+        let (target, copied) = (word(end), word(end + 4));
+        if target < HEADER
+            || target >= source.offset
+            || !target.is_multiple_of(PAGE)
+            || copied == 0
+            || copied >= source.size
+            || !copied.is_multiple_of(PAGE)
+            || entries.iter().any(|b| b.end() > target && b.offset < source.end())
+        {
+            return None;
+        }
+        Some(Move { source, target, copied })
+    } else {
+        None
+    };
+    entries.sort_unstable_by_key(|b| b.offset);
+    if entries.windows(2).any(|w| w[0].end() > w[1].offset) {
+        return None;
+    }
+    Some(Directory { sequence: word(4), entries, moving })
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -247,8 +354,8 @@ mod tests {
         budget: Rc<RefCell<usize>>,
     }
     impl Ram {
-        fn new(slots: usize) -> Self {
-            Ram { bytes: Rc::new(RefCell::new(vec![0x5A; slots * SLOT as usize])), budget: Rc::new(RefCell::new(usize::MAX)) }
+        fn new(pages: usize) -> Self {
+            Ram { bytes: Rc::new(RefCell::new(vec![0x5A; pages * PAGE as usize])), budget: Rc::new(RefCell::new(usize::MAX)) }
         }
         fn spend(&self) -> Result<(), &'static str> {
             let mut left = self.budget.borrow_mut();
@@ -283,7 +390,7 @@ mod tests {
     }
 
     fn content(seed: u8, len: usize) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(31) ^ seed ^ (i >> 8) as u8).collect()
+        (0..len).map(|i| (i as u8).wrapping_mul(31) ^ seed ^ (i >> 8) as u8 ^ (i >> 16) as u8).collect()
     }
     fn put(store: &mut Store<Ram>, data: &[u8]) -> Result<Blob, Error<&'static str>> {
         let mut upload = store.begin(digest(data), data.len() as u32)?;
@@ -301,34 +408,142 @@ mod tests {
         let (a, b) = (content(1, 100_000), content(2, 5));
         let first = put(&mut store, &a).unwrap();
         let second = put(&mut store, &b).unwrap();
-        assert_eq!((first.offset, second.offset), (SLOT, 3 * SLOT));
+        assert_eq!((first.offset, second.offset), (PAGE, 3 * PAGE));
         let store = Store::open(ram.clone()).unwrap();
         assert_eq!(store.find(&digest(&a)), Some(first));
         assert_eq!(store.find(&digest(&b)), Some(second));
-        assert_eq!(ram.bytes.borrow()[SLOT as usize..][..a.len()], a);
+        assert_eq!(ram.bytes.borrow()[PAGE as usize..][..a.len()], a);
+    }
+
+    fn check(store: &mut Store<Ram>, data: &[u8], offset: u32) {
+        let blob = store.find(&digest(data)).unwrap();
+        assert_eq!((blob.offset, blob.size), (offset, data.len() as u32));
+        assert!(store.verified(blob).unwrap());
     }
 
     #[test]
-    fn follows_the_walkthrough() {
-        let mut store = Store::open(Ram::new(12)).unwrap();
-        let kb = |seed: u8, kb: usize| content(seed, kb * 1024);
-        let (alpha, beta, gamma, delta) = (kb(1, 100), kb(2, 200), kb(3, 180), kb(4, 110));
-        assert_eq!(put(&mut store, &alpha).unwrap().offset, SLOT);
-        assert_eq!(put(&mut store, &beta).unwrap().offset, 3 * SLOT);
-        let open = store.hold(&digest(&alpha)).unwrap();
-        store.remove(&digest(&alpha)).unwrap();
-        assert_eq!(store.find(&digest(&alpha)), None);
-        assert_eq!(store.begin(digest(&delta), delta.len() as u32).unwrap().blob.offset, 7 * SLOT);
-        store.release(&open);
-        assert_eq!(put(&mut store, &gamma).unwrap().offset, 7 * SLOT);
-        assert_eq!(put(&mut store, &delta).unwrap().offset, SLOT);
-        let all = [&beta, &gamma, &delta].map(|b| digest(b));
-        assert_eq!(store.largest_gap(&all), 2 * SLOT);
-        assert_eq!(store.largest_gap(&all[1..]), 4 * SLOT);
-        let open = store.hold(&all[0]).unwrap();
-        assert_eq!(store.largest_gap(&all[1..]), 2 * SLOT);
-        store.release(&open);
-        assert_eq!(put(&mut store, &kb(5, 129)), Err(Error::NoSpace));
+    fn packs_in_physical_order_and_appends_into_the_combined_space() {
+        let ram = Ram::new(9);
+        let mut store = Store::open(ram.clone()).unwrap();
+        let (a, b, c, d) = (content(1, 100), content(2, 150_000), content(3, 5), content(4, 76_000));
+        for data in [&a, &b, &c, &d] {
+            put(&mut store, data).unwrap();
+        }
+        let new = content(5, 3 * PAGE as usize);
+        assert_eq!(put(&mut store, &new), Err(Error::NoSpace));
+        // Older directories list images in upload order, which can differ
+        // from the physical layout after reusing a hole.
+        let mut entries = store.blobs().to_vec();
+        entries.reverse();
+        store.save(entries, None).unwrap();
+        let mut store = Store::open(ram.clone()).unwrap();
+        let keep = [&d, &b, &d, &new].map(|data| digest(data));
+        store.compact(&keep).unwrap();
+        assert_eq!(store.blobs().len(), 2);
+        assert_eq!(put(&mut store, &new).unwrap().offset, 6 * PAGE);
+        assert_eq!(put(&mut store, &a), Err(Error::NoSpace));
+        let mut store = Store::open(ram.clone()).unwrap();
+        check(&mut store, &b, PAGE);
+        check(&mut store, &d, 4 * PAGE);
+        check(&mut store, &new, 6 * PAGE);
+        *ram.budget.borrow_mut() = 0;
+        store.compact(&keep).unwrap(); // No erase or write for an already packed deployment.
+    }
+
+    #[test]
+    fn never_moves_or_evicts_a_mapped_image() {
+        let ram = Ram::new(5);
+        let mut store = Store::open(ram.clone()).unwrap();
+        let (a, b) = (content(1, 20), content(2, 40));
+        let first = put(&mut store, &a).unwrap();
+        let second = put(&mut store, &b).unwrap();
+        let held = store.hold(&second.digest).unwrap();
+        store.hold(&second.digest).unwrap();
+        assert_eq!(store.compact(&[first.digest]), Err(Error::InUse));
+        store.release(&held);
+        assert_eq!(store.compact(&[second.digest]), Err(Error::InUse));
+        check(&mut store, &a, PAGE);
+        check(&mut store, &b, 2 * PAGE);
+        // A reboot clears all mappings. An unmoved prefix can stay mapped.
+        let mut store = Store::open(ram).unwrap();
+        store.compact(&[second.digest]).unwrap();
+        check(&mut store, &b, PAGE);
+        store.hold(&second.digest).unwrap();
+        put(&mut store, &a).unwrap();
+        store.compact(&[second.digest]).unwrap();
+        assert_eq!(store.blobs().len(), 1);
+    }
+
+    #[test]
+    fn resumes_overlapping_moves_after_torn_data_and_directory_writes() {
+        let ram = Ram::new(6);
+        let mut store = Store::open(ram.clone()).unwrap();
+        let (a, b, c) = (content(1, 7), content(2, 140_000), content(3, 40));
+        for data in [&a, &b, &c] {
+            put(&mut store, data).unwrap();
+        }
+        let keep = [&b, &c].map(|data| digest(data));
+        let initial = ram.bytes.borrow().clone();
+        // One budget unit per erased sector and per written byte.
+        let prune = 1 + 16 + 2 * ENTRY;
+        let checkpoint = prune + 8;
+        let page = PAGE as usize + (PAGE / SECTOR) as usize;
+        let first = prune + page;
+        let second = first + checkpoint + page;
+        let last = second + checkpoint + b.len() - 2 * PAGE as usize + 3;
+        for boundary in [0, prune, first, first + checkpoint, second, second + checkpoint, last, last + prune] {
+            for budget in [boundary.saturating_sub(1), boundary, boundary + 37, boundary + 1024] {
+                ram.bytes.borrow_mut().copy_from_slice(&initial);
+                *ram.budget.borrow_mut() = budget;
+                let mut store = Store::open(ram.clone()).unwrap();
+                let result = store.compact(&keep);
+                assert!(matches!(result, Ok(()) | Err(Error::Flash("power cut"))));
+                *ram.budget.borrow_mut() = usize::MAX;
+                let mut store = Store::open(ram.clone()).unwrap();
+                for blob in store.blobs().to_vec() {
+                    assert!(store.verified(blob).unwrap(), "published corrupt image at budget {budget}");
+                }
+                if store.moving.is_some() {
+                    assert!(store.find(&keep[0]).is_none());
+                    assert!(matches!(store.begin([0; 32], 1), Err(Error::InUse)));
+                }
+                store.compact(&keep).unwrap();
+                check(&mut store, &b, PAGE);
+                check(&mut store, &c, 4 * PAGE);
+            }
+        }
+    }
+
+    #[test]
+    fn can_drop_an_interrupted_move_when_assignments_change() {
+        let ram = Ram::new(5);
+        let mut store = Store::open(ram.clone()).unwrap();
+        put(&mut store, b"removed").unwrap();
+        let image = put(&mut store, &content(2, 70_000)).unwrap();
+        let last = put(&mut store, b"last").unwrap();
+        *ram.budget.borrow_mut() = PAGE as usize + 1024;
+        assert_eq!(store.compact(&[image.digest, last.digest]), Err(Error::Flash("power cut")));
+        *ram.budget.borrow_mut() = usize::MAX;
+        let mut store = Store::open(ram).unwrap();
+        assert!(store.moving.is_some());
+        store.compact(&[last.digest]).unwrap();
+        check(&mut store, b"last", PAGE);
+        assert!(store.find(&image.digest).is_none());
+        assert_eq!(put(&mut store, b"new").unwrap().offset, 2 * PAGE);
+    }
+
+    #[test]
+    fn discards_a_corrupt_copy_before_it_can_run() {
+        let ram = Ram::new(5);
+        let mut store = Store::open(ram.clone()).unwrap();
+        put(&mut store, b"old").unwrap();
+        let data = content(5, 70_000);
+        let blob = put(&mut store, &data).unwrap();
+        ram.bytes.borrow_mut()[blob.offset as usize] ^= 1;
+        assert_eq!(store.compact(&[blob.digest]), Err(Error::WrongHash));
+        let mut store = Store::open(ram).unwrap();
+        assert!(store.find(&blob.digest).is_none());
+        assert_eq!(put(&mut store, &data).unwrap().offset, PAGE);
     }
 
     #[test]

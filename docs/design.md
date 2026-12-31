@@ -36,11 +36,15 @@ A board replaces a workload when anything in its description changes, not only i
 
 An image is named by its SHA-256. The server sends it once, and the board keeps it in flash across reboots. After writing, the board reads the image back and compares the hash.
 
-An image takes whole 64 KB slots, because the ESP32 maps flash in pages of that size. Images never move. When there is no gap, the board deletes images that no assigned workload uses. Each poll reports the largest gap that this could free, and the server only places a workload where its image fits in one piece.
+On each new or changed assignment, the agent waits for any current download, drops images that no assignment needs and packs the rest toward the start of the partition. It preserves physical order and appends missing images after the last one. Replicas share one copy. Deleting a workload leaves its image cached until the next deployment.
+
+Both ESP32 loaders execute directly from flash, so each ELF starts on the next 64 KiB page boundary. The server counts the rounded size of each distinct assigned image against total flash. Only older agents report a largest gap that also limits placement.
+
+The agent checks the layout before starting any new workload, even on a cache hit. If a running workload would move, the agent reboots and compacts after receiving assignments again, before mapping any images. Workloads already in the right place can keep running. Polls, retries and deployments with an unchanged layout cause no compaction writes.
 
 The server keeps an uploaded image for 5 minutes, even if no workload uses it yet.
 
-The directory exists twice, and writes alternate between the copies, so a power cut leaves at least one good copy.
+Directory updates alternate between two copies with sequence numbers and checksums. The agent copies images forward one 4 KiB sector at a time. When the destination overlaps the source, it records progress before overwriting each batch of source pages. After a power cut it can resume the move or discard the image if no longer assigned. A partially moved image stays hidden until its SHA-256 checks out.
 
 ## CPU limits
 
@@ -72,7 +76,7 @@ If the board itself crashes three times in a row, it starts without workloads an
 
 | Core | Threads |
 |---|---|
-| 0 | Wi-Fi, polling, downloads, reconciling |
+| 0 | Wi-Fi, polling, downloads, flash compaction, reconciling |
 | 1 | One thread for each of the 6 workload slots, the trusted app's tasks and their supervisor. Priorities are in [trusted.md](trusted.md) |
 
 Each thread is created with its final priority. A thread that starts low and raises itself may never get to run: next to a workload that never waits, it doesn't reach the line that raises it.
@@ -94,7 +98,7 @@ The board keeps the last 4 KB of each workload's log until the server confirms i
 | `0x9000` | 20 KB | ESP-IDF settings and the crash counter |
 | `0xE000` | 4 KB | Node settings: length, then JSON |
 | `0x10000` | 1,536 KB | Agent (1,488 KB used, because it contains all of ESP-IDF's core libraries) |
-| `0x190000` | 2,496 KB | Images: 38 slots of 64 KB |
+| `0x190000` | 2,496 KB | 64 KiB for the directory and 2,432 KiB for packed images |
 
 ## Testing without Wi-Fi
 

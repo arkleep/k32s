@@ -6,4 +6,4 @@ edition = "2021"
 [dependencies]
 blobstore = { path = "../blobstore" }
 proto = { path = "../proto" }
-serde_json = "1"
+serde_json = "1.0.157"

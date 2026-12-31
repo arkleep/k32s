@@ -13,12 +13,13 @@ use crate::{manifest, schedule, server};
 struct Simulated {
     link: Link,
     store: HashMap<String, Vec<u8>>,
-    keep: Vec<String>,
 }
 impl Runtime for Simulated {
     type Run = u32;
-    fn keep(&mut self, images: Vec<String>) {
-        self.keep = images;
+    fn keep(&mut self, images: Vec<String>, deploying: bool) {
+        if deploying {
+            self.store.retain(|image, _| images.contains(image));
+        }
     }
     fn image(&mut self, spec: &WorkloadSpec) -> Image {
         if !self.store.contains_key(&spec.image) {
@@ -58,7 +59,7 @@ struct Board {
 }
 impl Board {
     fn new(name: &'static str, address: &str) -> Self {
-        let runtime = Simulated { link: Link::new(address), store: HashMap::new(), keep: vec![] };
+        let runtime = Simulated { link: Link::new(address), store: HashMap::new() };
         Board { name, link: Link::new(address), node: Node::new(runtime, None), now: 0 }
     }
     fn poll(&mut self) {

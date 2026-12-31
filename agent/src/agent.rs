@@ -72,6 +72,8 @@ pub fn run() {
         allow_trusted,
         agent: Some(trusted::agent_id()),
         problem: None,
+        // Compaction makes total assigned flash the only placement limit.
+        // Only older agents need the server to check a physical gap.
         stored: None,
         workloads: vec![],
     };
@@ -127,7 +129,6 @@ fn talk(node: Arc<Mutex<Node<Board>>>, mut status: NodeStatus, config: Option<No
             status.workloads = node.status(now);
             status.problem = node.problem();
             status.capacity.sram = Some(trusted::available_sram());
-            status.stored = Some(node.runtime.stored());
         }
         match Link::new(&address).poll(&status) {
             Ok(desired) => {

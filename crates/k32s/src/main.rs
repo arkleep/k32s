@@ -133,7 +133,7 @@ fn get_nodes(client: &Client) -> Result<()> {
             n.status.node.clone(),
             format!("{:?}", n.state),
             n.status.chip.clone(),
-            format!("{}/{}", used.slots + used.trusted, cap.slots + n.status.allow_trusted as u32),
+            (used.slots + used.trusted).to_string(),
             format!("{}m/{}m", used.cpu, cap.cpu),
             format!("{}Ki/{}Ki", used.memory / 1024, cap.memory / 1024),
             format!("{}Ki/{}Ki", used.flash / 1024, cap.flash / 1024),

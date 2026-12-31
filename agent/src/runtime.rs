@@ -10,7 +10,7 @@ use esp_idf_svc::hal::cpu::Core;
 use esp_idf_svc::sys;
 use node::trusted::ISOLATED_BURST as BURST_PRIORITY;
 use node::{Band, Image, Link, LogBuffer, Outcome, Past, Runtime, Throttle, Tries};
-use proto::{Mode, Stored, WorkloadSpec};
+use proto::{Mode, WorkloadSpec};
 use sandbox::{Fault, Sandbox};
 
 use crate::flash::Partition;
@@ -59,8 +59,8 @@ struct Worker {
 
 #[derive(Default)]
 struct Pulls {
-    keep: Vec<Digest>,
-    busy: Option<Digest>,
+    pending: Option<Vec<Digest>>,
+    busy: bool,
     failed: HashMap<Digest, String>,
 }
 
@@ -106,37 +106,32 @@ impl Board {
     pub fn flash_capacity(&self) -> u32 {
         self.store.lock().unwrap().capacity()
     }
-
-    pub fn stored(&self) -> Stored {
-        let keep = self.pulls.lock().unwrap().keep.clone();
-        let store = self.store.lock().unwrap();
-        let images = store.blobs().iter().filter(|b| keep.contains(&b.digest)).map(|b| blobstore::to_hex(&b.digest)).collect();
-        Stored { images, largest_gap: store.largest_gap(&keep) }
-    }
 }
 
 impl Runtime for Board {
     type Run = Run;
 
-    fn keep(&mut self, images: Vec<String>) {
-        self.pulls.lock().unwrap().keep = images.iter().filter_map(|i| blobstore::from_hex(i)).collect();
+    fn keep(&mut self, images: Vec<String>, deploying: bool) {
+        let mut pulls = self.pulls.lock().unwrap();
+        if deploying || pulls.pending.is_some() {
+            pulls.pending = Some(images.iter().filter_map(|i| blobstore::from_hex(i)).collect());
+        }
     }
 
     fn image(&mut self, spec: &WorkloadSpec) -> Image {
         let Some(digest) = blobstore::from_hex(&spec.image) else { return Image::Failed("bad image name".into()) };
-        let stored = self.store.lock().unwrap().find(&digest).is_some();
         let mut pulls = self.pulls.lock().unwrap();
         if let Some(reason) = pulls.failed.remove(&digest) {
             return Image::Failed(reason);
         }
-        if stored {
+        // Even a cached image must wait until all moves have finished.
+        if pulls.pending.is_none() && self.store.lock().unwrap().find(&digest).is_some() {
             return Image::Ready;
         }
-        if pulls.busy.is_some() {
-            return Image::Pulling;
+        if !pulls.busy {
+            pulls.busy = true;
+            self.puller.send((digest, spec.size));
         }
-        pulls.busy = Some(digest);
-        self.puller.send((digest, spec.size));
         Image::Pulling
     }
 
@@ -336,10 +331,33 @@ impl Drop for Granted<'_> {
 fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox: Queue<(Digest, u32)>) {
     loop {
         let (digest, size) = inbox.recv();
+        // One worker owns all uploads and moves. A new assignment cannot
+        // invalidate a streaming upload's offset between network reads.
+        let pending = pulls.lock().unwrap().pending.clone();
+        if let Some(keep) = pending {
+            let result = store.lock().unwrap().compact(&keep);
+            let mut pulls = pulls.lock().unwrap();
+            pulls.busy = false;
+            if pulls.pending.as_ref() != Some(&keep) {
+                continue; // The next request will prepare the newer assignment.
+            }
+            match result {
+                Ok(()) => pulls.pending = None,
+                Err(blobstore::Error::InUse) => {
+                    drop(pulls);
+                    log::info!("rebooting to compact mapped workloads before deployment");
+                    trusted::reboot();
+                }
+                Err(e) => {
+                    pulls.failed.insert(digest, format!("can't compact flash: {e:?}"));
+                }
+            }
+            continue;
+        }
         let started = now_us();
-        let result = pull(&store, &pulls, &server, digest, size);
+        let result = pull(&store, &server, digest, size);
         let mut pulls = pulls.lock().unwrap();
-        pulls.busy = None;
+        pulls.busy = false;
         match result {
             Ok(()) => log::info!("pulled {} KB in {} ms", size.div_ceil(1024), (now_us() - started) / 1000),
             Err(reason) => drop(pulls.failed.insert(digest, format!("can't download the image: {reason}"))),
@@ -347,23 +365,12 @@ fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox
     }
 }
 
-fn pull(store: &SharedStore, pulls: &Mutex<Pulls>, server: &Address, digest: Digest, size: u32) -> Result<(), String> {
+fn pull(store: &SharedStore, server: &Address, digest: Digest, size: u32) -> Result<(), String> {
     let address = server.lock().unwrap().clone().ok_or("no server")?;
-    let mut upload = loop {
-        let mut store = store.lock().unwrap();
-        if store.find(&digest).is_some() {
-            return Ok(());
-        }
-        match store.begin(digest, size) {
-            Ok(upload) => break upload,
-            Err(blobstore::Error::NoSpace) => {}
-            Err(e) => return Err(format!("{e:?}")),
-        }
-        let keep = pulls.lock().unwrap().keep.clone();
-        let unused = store.blobs().iter().find(|b| !keep.contains(&b.digest)).copied();
-        let unused = unused.ok_or_else(|| format!("no free gap of {} KB in flash", size.div_ceil(1024)))?;
-        store.remove(&unused.digest).map_err(|e| e.to_string())?;
-    };
+    let mut upload = store.lock().unwrap().begin(digest, size).map_err(|e| match e {
+        blobstore::Error::NoSpace => format!("not enough flash for {} KB", size.div_ceil(1024)),
+        e => format!("{e:?}"),
+    })?;
     Link::new(&address)
         .download(&blobstore::to_hex(&digest), |part| store.lock().unwrap().write(&mut upload, part).map_err(|e| format!("{e:?}")))?;
     store.lock().unwrap().commit(upload).map(drop).map_err(|e| format!("{e:?}"))

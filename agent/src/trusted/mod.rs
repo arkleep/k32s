@@ -24,7 +24,7 @@ use crate::flash::Partition;
 use crate::workload::{self, now_us};
 
 pub use record::{crashed, take as last_run};
-use shutdown::reboot;
+pub use shutdown::reboot;
 
 const TICK: Duration = Duration::from_millis(5);
 const SUPERVISOR_PRIORITY: u32 = 22;

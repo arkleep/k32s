@@ -31,7 +31,7 @@ pub struct Past {
 
 pub trait Runtime {
     type Run;
-    fn keep(&mut self, images: Vec<String>);
+    fn keep(&mut self, images: Vec<String>, deploying: bool);
     fn image(&mut self, spec: &WorkloadSpec) -> Image;
     fn recall(&mut self, _spec: &WorkloadSpec) -> Option<Past> {
         None
@@ -114,10 +114,14 @@ impl<R: Runtime> Node<R> {
                 }
             }
         }
+        let before = self.items.len();
         self.items.retain(|i| !i.leaving || matches!(i.state, State::Running { .. }));
-        self.runtime.keep(self.items.iter().map(|i| i.spec.image.clone()).collect());
         if self.items.iter().any(|i| i.leaving) {
             return;
+        }
+        let deploying = self.items.iter().any(|i| i.fresh);
+        if deploying || self.items.len() != before {
+            self.runtime.keep(self.items.iter().map(|i| i.spec.image.clone()).collect(), deploying);
         }
         for item in &mut self.items {
             if core::mem::take(&mut item.fresh) {
@@ -242,10 +246,15 @@ mod tests {
         stopping: bool,
         slow_stop: bool,
         full: bool,
+        deployments: Vec<Vec<String>>,
     }
     impl Runtime for Fake {
         type Run = ();
-        fn keep(&mut self, _: Vec<String>) {}
+        fn keep(&mut self, images: Vec<String>, deploying: bool) {
+            if deploying {
+                self.deployments.push(images);
+            }
+        }
         fn image(&mut self, _: &WorkloadSpec) -> Image {
             if self.ready {
                 Image::Ready
@@ -302,6 +311,25 @@ mod tests {
     }
     fn phase(node: &mut Node<Fake>) -> Phase {
         node.status(0)[0].phase
+    }
+
+    #[test]
+    fn prepares_once_per_deployment_even_for_cached_images() {
+        let mut node = node(Restart::Always);
+        let first = spec(1, Restart::Always);
+        let second = spec(2, Restart::Always);
+        node.apply(vec![first.clone()]);
+        node.tick(1);
+        node.runtime.next = Some(Outcome::Exited(1));
+        node.tick(2);
+        node.tick(1002);
+        assert_eq!(node.runtime.deployments.len(), 1);
+        node.apply(vec![first.clone(), second]);
+        node.tick(1003);
+        assert_eq!(node.runtime.deployments[1], ["00", "00"]);
+        node.apply(vec![first]);
+        node.tick(1004);
+        assert_eq!(node.runtime.deployments.len(), 2);
     }
 
     #[test]
@@ -364,10 +392,12 @@ mod tests {
         node.apply(vec![spec(2, Restart::Always)]);
         node.tick(1);
         assert_eq!(node.runtime.starts, 1);
+        assert_eq!(node.runtime.deployments.len(), 1);
         assert_eq!(node.status(1).len(), 1);
         node.runtime.slow_stop = false;
         node.tick(2);
         assert_eq!((node.runtime.starts, node.items.len()), (2, 1));
+        assert_eq!(node.runtime.deployments.len(), 2);
     }
 
     #[test]
@@ -407,6 +437,7 @@ mod tests {
         node.apply(vec![new.clone()]);
         node.tick(2);
         assert_eq!((node.runtime.starts, node.items.len()), (2, 1));
+        assert_eq!(node.runtime.deployments.len(), 2);
         assert_eq!(node.items[0].spec, new);
     }
 

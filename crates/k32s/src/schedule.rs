@@ -184,6 +184,20 @@ pub mod tests {
     }
 
     #[test]
+    fn compacting_nodes_only_need_total_space_for_distinct_images() {
+        let mut n = node("a");
+        n.status.capacity.flash = 5 * FLASH_STEP;
+        let first = Workload { size: FLASH_STEP + 1, ..workload("first") };
+        let next = Workload { size: 3 * FLASH_STEP, ..workload("next") };
+        reserve(&mut n, &first);
+        reserve(&mut n, &first);
+        assert_eq!(place(&next, &[n.clone()]), Ok(0));
+        reserve(&mut n, &next);
+        assert_eq!(n.used.flash, n.status.capacity.flash);
+        assert_eq!(place(&workload("extra"), &[n]), Err("a: needs 64Ki flash, 0Ki free".into()));
+    }
+
+    #[test]
     fn needs_flash_in_one_piece() {
         let large = Workload { size: 768 * 1024, ..workload("large") };
         let mut n = node("a");
