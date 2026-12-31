@@ -110,6 +110,8 @@ By default, the agent restarts a `Service` whenever it exits. A `Job` runs to co
 | Capacity | Up to six per board | One per board alongside the isolated workloads |
 | Crash recovery | The agent can restart the affected workload on its own. | A crash reboots the board and interrupts every workload. |
 
+New isolated builds use 4 KiB flash sectors. Programs with more than 6,912 bytes of code and literals can use the [execute-in-place linker script](docs/usage.md#choosing-a-flash-layout). Trusted applications and existing execute-in-place images retain dedicated 64 KiB pages.
+
 The sandbox limits the damage a bug can cause. It cannot safely contain hostile code. Leave trusted mode disabled unless you control the applications on the board.
 
 ## How a deployment works

@@ -71,7 +71,7 @@ pub struct Board {
     store: SharedStore,
     workers: Vec<Worker>,
     pulls: Arc<Mutex<Pulls>>,
-    puller: Queue<(Digest, u32)>,
+    puller: Queue<(Digest, u32, bool)>,
 }
 
 impl Board {
@@ -124,13 +124,12 @@ impl Runtime for Board {
         if let Some(reason) = pulls.failed.remove(&digest) {
             return Image::Failed(reason);
         }
-        // Even a cached image must wait until all moves have finished.
         if pulls.pending.is_none() && self.store.lock().unwrap().find(&digest).is_some() {
             return Image::Ready;
         }
         if !pulls.busy {
             pulls.busy = true;
-            self.puller.send((digest, spec.size));
+            self.puller.send((digest, spec.size, spec.packed));
         }
         Image::Pulling
     }
@@ -145,6 +144,10 @@ impl Runtime for Board {
             return Err("this node doesn't allow trusted workloads".into());
         }
         let blob = self.store.lock().unwrap().hold(&digest).ok_or("the image is gone")?;
+        if blob.packed != spec.packed || (blob.packed && spec.mode == Mode::Trusted) {
+            self.store.lock().unwrap().release(&blob);
+            return Err("invalid image storage layout".into());
+        }
         let shared = Arc::new(Shared::default());
         let started = match spec.mode {
             Mode::Trusted => trusted::start(self.partition, &blob, spec, log, tries, shared.cpu_us.clone()).map(Execution::Trusted),
@@ -208,7 +211,7 @@ fn execute(partition: Partition, job: Job) -> Option<Outcome> {
     let loaded = partition
         .map(blob.offset, blob.size)
         .map_err(|e| e.to_string())
-        .and_then(|elf| workload::load(&elf, partition.address() + blob.offset, spec.memory).map_err(|e| format!("can't start: {e:?}")));
+        .and_then(|elf| workload::load(&elf, partition.address() + blob.offset, spec.memory, blob.packed).map_err(|e| format!("can't start: {e:?}")));
     let mut native = match loaded {
         Ok(native) => native,
         Err(reason) => {
@@ -328,18 +331,16 @@ impl Drop for Granted<'_> {
     }
 }
 
-fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox: Queue<(Digest, u32)>) {
+fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox: Queue<(Digest, u32, bool)>) {
     loop {
-        let (digest, size) = inbox.recv();
-        // One worker owns all uploads and moves. A new assignment cannot
-        // invalidate a streaming upload's offset between network reads.
+        let (digest, size, packed) = inbox.recv();
         let pending = pulls.lock().unwrap().pending.clone();
         if let Some(keep) = pending {
             let result = store.lock().unwrap().compact(&keep);
             let mut pulls = pulls.lock().unwrap();
             pulls.busy = false;
             if pulls.pending.as_ref() != Some(&keep) {
-                continue; // The next request will prepare the newer assignment.
+                continue;
             }
             match result {
                 Ok(()) => pulls.pending = None,
@@ -355,7 +356,7 @@ fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox
             continue;
         }
         let started = now_us();
-        let result = pull(&store, &server, digest, size);
+        let result = pull(&store, &server, digest, size, packed);
         let mut pulls = pulls.lock().unwrap();
         pulls.busy = false;
         match result {
@@ -365,9 +366,9 @@ fn pull_all(store: SharedStore, pulls: Arc<Mutex<Pulls>>, server: Address, inbox
     }
 }
 
-fn pull(store: &SharedStore, server: &Address, digest: Digest, size: u32) -> Result<(), String> {
+fn pull(store: &SharedStore, server: &Address, digest: Digest, size: u32, packed: bool) -> Result<(), String> {
     let address = server.lock().unwrap().clone().ok_or("no server")?;
-    let mut upload = store.lock().unwrap().begin(digest, size).map_err(|e| match e {
+    let mut upload = store.lock().unwrap().begin(digest, size, packed).map_err(|e| match e {
         blobstore::Error::NoSpace => format!("not enough flash for {} KB", size.div_ceil(1024)),
         e => format!("{e:?}"),
     })?;

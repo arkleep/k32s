@@ -27,6 +27,7 @@ pub struct Context {
     pub pc: u32,
     pub pid: u32,
     pub vectors: u32,
+    pub code: *const u32,
     k_a0: u32,
     k_a1: u32,
     k_ps: u32,
@@ -234,8 +235,11 @@ k32s_drop:
     rsr.misc3 a1
     rfi     5
     .align  4
+    // Fail assembly if vectors grow into the program area.
+    .org    k32s_vectors + {vector_bytes}
 k32s_vectors_end:
     "#,
+    vector_bytes = const loader::IRAM_CODE.start - super::VECTOR_PAGE as u32,
 );
 
 global_asm!(
@@ -319,7 +323,26 @@ k32s_enter:
     l32r    a7, .Lpage_owner
     l32i    a8, a7, 0
     s32i    a0, a7, 0
-    bne     a8, a0, 1f
+    beq     a8, a0, .Lsame_owner
+    l32i    a8, a0, {code}
+    addx4   a9, a6, a4
+    movi    a10, {code_words}
+    beqz    a8, .Lclear_code
+.Lcopy_code:
+    l32i    a11, a8, 0
+    s32i    a11, a9, 0
+    addi    a8, a8, 4
+    addi    a9, a9, 4
+    addi    a10, a10, -1
+    bnez    a10, .Lcopy_code
+    j       1f
+.Lclear_code:
+    s32i    a8, a9, 0
+    addi    a9, a9, 4
+    addi    a10, a10, -1
+    bnez    a10, .Lclear_code
+    j       1f
+.Lsame_owner:
     l32r    a7, .Ldrop_offset
     add     a4, a4, a7
     add     a5, a5, a7
@@ -376,6 +399,10 @@ k32s_enter:
     save_sr ccount, {entered}
     l32r    a2, .Lwindow
     l32r    a3, .Lcache_ctrl1
+    l32i    a1, a0, {code}
+    beqz    a1, .Lopen_flash
+    addi    a2, a2, 4
+.Lopen_flash:
     l32i    a1, a2, 0
     memw
     s32i    a1, a3, 0
@@ -640,6 +667,8 @@ k32s_parked:
     k_ccompare2 = const offset_of!(Context, k_ccompare) + 8,
     pid = const offset_of!(Context, pid),
     vectors = const offset_of!(Context, vectors),
+    code = const offset_of!(Context, code),
+    code_words = const loader::IRAM_CODE.len / 4,
     sar = const offset_of!(Context, sar),
     lbeg = const offset_of!(Context, lbeg),
     lend = const offset_of!(Context, lend),

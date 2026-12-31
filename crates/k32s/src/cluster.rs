@@ -345,6 +345,7 @@ impl Cluster {
                 name: i.name(),
                 image: w.image,
                 size: w.size,
+                packed: w.packed,
                 mode: w.mode,
                 restart: w.restart,
                 cpu_request: w.cpu_request,

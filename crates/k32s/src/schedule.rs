@@ -2,8 +2,8 @@ use proto::{round_up, Mode, FLASH_STEP};
 
 use crate::api::{NodeState, NodeView, Workload};
 
-fn flash(size: u32) -> u32 {
-    round_up(size.max(1), FLASH_STEP)
+fn flash(w: &Workload) -> u32 {
+    round_up(w.size.max(1), if w.packed { blobstore::SECTOR } else { FLASH_STEP })
 }
 
 pub fn reserve(node: &mut NodeView, w: &Workload) {
@@ -17,20 +17,23 @@ pub fn reserve(node: &mut NodeView, w: &Workload) {
     used.gpio.extend(&w.gpio);
     if !used.images.contains(&w.image) {
         used.images.push(w.image.clone());
-        used.flash += flash(w.size);
+        used.flash += flash(w);
         if node.status.stored.as_ref().is_some_and(|s| !s.images.contains(&w.image)) {
-            used.incoming += flash(w.size);
+            used.incoming += flash(w);
         }
     }
 }
 
 pub fn never_fits(w: &Workload, node: &NodeView) -> bool {
-    node.status.stored.as_ref().is_some_and(|s| !s.images.contains(&w.image) && flash(w.size) > s.largest_gap)
+    node.status.stored.as_ref().is_some_and(|s| !s.images.contains(&w.image) && flash(w) > s.largest_gap)
 }
 
 pub fn incompatible(w: &Workload, status: &proto::NodeStatus) -> Option<String> {
     if status.chip != "esp32" {
         return Some(format!("wrong chip ({})", status.chip));
+    }
+    if w.packed && !status.capacity.packed {
+        return Some("needs an agent that supports packed images".into());
     }
     if w.mode == Mode::Trusted && !status.allow_trusted {
         return Some("doesn't allow trusted workloads".into());
@@ -69,7 +72,7 @@ fn obstacle(w: &Workload, node: &NodeView) -> Option<String> {
     if let Some(pin) = w.gpio.iter().find(|p| used.gpio.contains(p)) {
         return Some(format!("GPIO {pin} is taken"));
     }
-    let new_flash = if used.images.contains(&w.image) { 0 } else { flash(w.size) / 1024 };
+    let new_flash = if used.images.contains(&w.image) { 0 } else { flash(w) / 1024 };
     let gap = node.status.stored.as_ref().map_or(cap.flash, |s| s.largest_gap) / 1024;
     short("CPU", w.cpu_request, cap.cpu, used.cpu, "m")
         .or_else(|| short("memory", w.memory / 1024, cap.memory / 1024, used.memory / 1024, "Ki"))
@@ -109,7 +112,7 @@ pub mod tests {
             chip: "esp32".into(),
             boot: 1,
             uptime_ms: 0,
-            capacity: Capacity { sram: None, cpu: 1000, memory: 4096 * 1024, flash: 2432 * 1024, slots: 6 },
+            capacity: Capacity { sram: None, cpu: 1000, memory: 4096 * 1024, flash: 2432 * 1024, packed: false, slots: 6 },
             allow_trusted: false,
             agent: Some(proto::AgentId([1; 8])),
             problem: None,
@@ -126,6 +129,7 @@ pub mod tests {
             kind: Kind::Service,
             image: name.into(),
             size: 10_000,
+            packed: false,
             mode: Mode::Untrusted,
             replicas: 1,
             restart: Restart::Always,
@@ -173,6 +177,22 @@ pub mod tests {
             change(&mut w, &mut n);
             assert_eq!(place(&w, &[n]), Err(format!("a: {reason}")));
         }
+    }
+
+    #[test]
+    fn packed_images_need_capable_nodes_and_share_only_storage() {
+        let mut n = node("a");
+        let w = Workload { packed: true, ..workload("small") };
+        assert!(place(&w, &[n.clone()]).unwrap_err().contains("packed images"));
+        n.status.capacity.packed = true;
+        n.status.capacity.flash = FLASH_STEP + 3 * blobstore::SECTOR;
+        reserve(&mut n, &w);
+        reserve(&mut n, &w);
+        assert_eq!((n.used.flash, n.used.memory), (12 * 1024, 128 * 1024));
+        let xip = workload("large");
+        assert_eq!(place(&xip, &[n.clone()]), Ok(0));
+        reserve(&mut n, &xip);
+        assert_eq!(n.used.flash, n.status.capacity.flash);
     }
 
     #[test]

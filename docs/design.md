@@ -36,15 +36,24 @@ A board replaces a workload when anything in its description changes, not only i
 
 An image is named by its SHA-256. The server sends it once, and the board keeps it in flash across reboots. After writing, the board reads the image back and compares the hash.
 
-On each new or changed assignment, the agent waits for any current download, drops images that no assignment needs and packs the rest toward the start of the partition. It preserves physical order and appends missing images after the last one. Replicas share one copy. Deleting a workload leaves its image cached until the next deployment.
+On each deployment the agent waits for the current download, drops images that no assignment needs and closes the gaps. Replicas share one copy. Deleting a workload leaves its image cached until the next deployment.
 
-Both ESP32 loaders execute directly from flash, so each ELF starts on the next 64 KiB page boundary. The server counts the rounded size of each distinct assigned image against total flash. Only older agents report a largest gap that also limits placement.
+The two layouts grow toward each other, keeping one continuous free range in the middle.
+
+| Layout | Flash per distinct ELF | Placement | Execution |
+|---|---|---|---|
+| Packed | Rounded up to 4 KiB | From the end of the partition down | The sandbox copies instructions into IRAM and constants into private PSRAM. |
+| Execute in place (XIP) | Rounded up to 64 KiB | From the directory up | Each trusted or XIP application gets dedicated MMU pages. |
+
+The CLI identifies the layout from the ELF entry point. The server validates the program headers and only assigns packed images to agents that advertise support. The agent checks the actual ELF before loading it. This matters even if a packed image happens to start on a page boundary. An XIP mapping would give the workload access to the rest of that physical page.
+
+Bit zero of the directory offset marks a packed image. The actual offset always falls on a sector boundary. Existing XIP entries have this bit clear. When a dedicated page reuses space that contained packed images, the agent erases unused sectors at the end of the page before publishing the entry.
 
 The agent checks the layout before starting any new workload, even on a cache hit. If a running workload would move, the agent reboots and compacts after receiving assignments again, before mapping any images. Workloads already in the right place can keep running. Polls, retries and deployments with an unchanged layout cause no compaction writes.
 
 The server keeps an uploaded image for 5 minutes, even if no workload uses it yet.
 
-Directory updates alternate between two copies with sequence numbers and checksums. The agent copies images forward one 4 KiB sector at a time. When the destination overlaps the source, it records progress before overwriting each batch of source pages. After a power cut it can resume the move or discard the image if no longer assigned. A partially moved image stays hidden until its SHA-256 checks out.
+Directory updates alternate between two copies with sequence numbers and checksums. The agent copies one 4 KiB sector at a time, starting at the low end for XIP and the high end for packed images. When the destination overlaps the source, it records progress before overwriting each batch of source pages. After a power cut it can resume the move or discard the image if no longer assigned. A partially moved image stays hidden until its SHA-256 checks out.
 
 ## CPU limits
 
@@ -98,7 +107,7 @@ The board keeps the last 4 KB of each workload's log until the server confirms i
 | `0x9000` | 20 KB | ESP-IDF settings and the crash counter |
 | `0xE000` | 4 KB | Node settings: length, then JSON |
 | `0x10000` | 1,536 KB | Agent (1,488 KB used, because it contains all of ESP-IDF's core libraries) |
-| `0x190000` | 2,496 KB | 64 KiB for the directory and 2,432 KiB for packed images |
+| `0x190000` | 2,496 KB | 64 KiB for the directory and 2,432 KiB shared by both image layouts |
 
 ## Testing without Wi-Fi
 

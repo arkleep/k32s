@@ -1,6 +1,9 @@
 mod context;
 mod mmu;
 
+extern crate alloc;
+use alloc::{boxed::Box, vec};
+
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -11,7 +14,6 @@ use context::*;
 use mmu::*;
 
 const RAM: u32 = loader::ESP32.data.start;
-const CODE_PAGES: u32 = loader::ESP32.code.len / FLASH_PAGE;
 
 const VECTOR_PAGE: usize = 0x4009_E000;
 const IRAM_PAGE: usize = 8192;
@@ -99,6 +101,8 @@ fn unmap(pid: u32) {
 pub struct Esp32 {
     slot: usize,
     _pages: Pages,
+    // Kernel-owned, word-aligned backing for Context::code.
+    _code: Option<Box<[u32]>>,
 }
 
 fn load_data(elf: &[u8], plan: &Plan, start: u32, ram: u32) -> Result<Pages, Error> {
@@ -187,7 +191,7 @@ impl Sandbox for Esp32 {
 
     fn new(elf: &[u8], flash_offset: u32, plan: &Plan, ram: u32) -> Result<Self, Error> {
         let bad = Error::BadImage;
-        if flash_offset % FLASH_PAGE != 0 {
+        if !plan.packed() && flash_offset % FLASH_PAGE != 0 {
             return Err(bad(loader::Error::Misaligned));
         }
         let ram = ram.checked_next_multiple_of(RAM_PAGE).ok_or(Error::NoMemory)?;
@@ -196,23 +200,41 @@ impl Sandbox for Esp32 {
         let pages = load_data(elf, plan, RAM, ram)?;
 
         let pid = FIRST_PID + slot.0 as u32;
-        let own = flash_offset / FLASH_PAGE;
+        let code = if plan.packed() {
+            let mut words = vec![0u32; loader::IRAM_CODE.len as usize / 4].into_boxed_slice();
+            for s in plan.segments().iter().filter(|s| s.kind == Kind::Code) {
+                let first = ((s.vaddr - loader::IRAM_CODE.start) / 4) as usize;
+                let data = &elf[s.offset as usize..][..s.file_len as usize];
+                for (word, bytes) in words[first..].iter_mut().zip(data.chunks_exact(4)) {
+                    *word = u32::from_le_bytes(bytes.try_into().unwrap());
+                }
+            }
+            Some(words)
+        } else {
+            None
+        };
+        // Never install a shared physical page in a workload's MMU table.
+        const INVALID: u32 = 1 << 8;
+        let own = if code.is_some() { INVALID } else { flash_offset / FLASH_PAGE };
         map([
-            Entries::same(code_entry(pid), CODE_PAGES, own),
+            Entries::same(code_entry(pid), 128, own),
             Entries::same(rodata_entry(pid), 16, own),
             Entries::same(ram_entry(pid), 128, pages.first()),
         ]);
-        map_flash(plan, &Self::LAYOUT, own, code_entry(pid), rodata_entry(pid));
+        if code.is_none() {
+            map_flash(plan, &Self::LAYOUT, own, code_entry(pid), rodata_entry(pid));
+        }
         for (i, page) in pages.iter().enumerate() {
             map([Entries::same(ram_entry(pid) + 64 + i as u32, 1, page)]);
         }
 
         let slot_index = slot.0;
         core::mem::forget(slot);
-        let sandbox = Esp32 { slot: slot_index, _pages: pages };
+        let sandbox = Esp32 { slot: slot_index, _pages: pages, _code: code };
         unsafe {
             let ctx = &mut *sandbox.context();
             *ctx = Context::EMPTY;
+            ctx.code = sandbox._code.as_ref().map_or(core::ptr::null(), |c| c.as_ptr());
             ctx.ar[1] = stack;
             ctx.windowstart = 1;
             ctx.pc = plan.entry;

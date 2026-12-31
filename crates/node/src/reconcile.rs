@@ -293,6 +293,7 @@ mod tests {
             name: format!("w{uid}"),
             image: "00".into(),
             size: 1,
+            packed: false,
             mode: Mode::Untrusted,
             restart,
             cpu_request: 0,

@@ -34,8 +34,11 @@ pub trait Host {
     }
 }
 
-pub fn load(elf: &[u8], flash_offset: u32, ram: u32) -> Result<Native, Error> {
+pub fn load(elf: &[u8], flash_offset: u32, ram: u32, packed: bool) -> Result<Native, Error> {
     let plan = loader::plan(elf, &Native::LAYOUT).map_err(Error::BadImage)?;
+    if plan.packed() != packed {
+        return Err(Error::BadImage(loader::Error::Misaligned));
+    }
     Native::new(elf, flash_offset, &plan, ram)
 }
 

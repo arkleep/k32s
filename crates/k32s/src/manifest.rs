@@ -134,6 +134,7 @@ fn resolve(m: Manifest, elf: &[u8]) -> Result<Workload> {
         kind: m.kind,
         image: blobstore::to_hex(&blobstore::digest(elf)),
         size: elf.len() as u32,
+        packed: !trusted && loader::plan(elf, &loader::ESP32).is_ok_and(|plan| plan.packed()),
         mode: m.mode,
         replicas,
         restart: m.restart.unwrap_or(default_restart),
@@ -177,6 +178,7 @@ pub fn check(w: &Workload, elf: &[u8]) -> Result<()> {
     if w.mode == Mode::Trusted {
         ensure!((SRAM_STEP..=MAX_SRAM).contains(&w.sram), "the sram limit must be between 1 byte and 128Ki");
         ensure!(w.arg == 0, "arg only works in untrusted mode");
+        ensure!(!w.packed, "trusted apps need dedicated flash pages");
         let header = trusted_header(elf)?;
         ensure!(w.agent == Some(proto::AgentId(header.agent)), "the agent version is wrong");
         header.check_limits(w.memory, w.sram).map_err(anyhow::Error::msg)?;
@@ -184,6 +186,7 @@ pub fn check(w: &Workload, elf: &[u8]) -> Result<()> {
     }
     ensure!(w.sram == 0 && w.agent.is_none(), "sram only works in trusted mode");
     let plan = loader::plan(elf, &loader::ESP32).map_err(|e| anyhow::anyhow!("the image can't run on an ESP32: {e:?}"))?;
+    ensure!(w.packed == plan.packed(), "the flash layout does not match the ELF, rebuild the CLI and reapply");
     if plan.stack_top(&loader::ESP32, w.memory, loader::ESP32_MIN_STACK).is_err() {
         bail!("the memory limit is too small for the image's data and a stack");
     }
@@ -244,6 +247,23 @@ pub mod tests {
 
     fn parse(yaml: &str) -> Result<Workload> {
         resolve(serde_yaml_ng::from_str(yaml)?, &elf(0))
+    }
+
+    #[test]
+    fn derives_storage_from_the_elf_and_rejects_mismatched_declarations() {
+        let mut packed = elf(0);
+        let entry = loader::IRAM_CODE.start.to_le_bytes();
+        packed[24..28].copy_from_slice(&entry);
+        packed[60..64].copy_from_slice(&entry);
+        let manifest = serde_yaml_ng::from_str("kind: Service\nname: a\nimage: x\n").unwrap();
+        let mut w = resolve(manifest, &packed).unwrap();
+        assert!(w.packed);
+        assert!(check(&w, &elf(0)).is_err());
+        w.packed = false;
+        assert!(check(&w, &packed).is_err());
+        let mut trusted = resolve(serde_yaml_ng::from_str("kind: Service\nname: t\nimage: x\nmode: trusted\n").unwrap(), &trusted_elf([1; 8])).unwrap();
+        trusted.packed = true;
+        assert!(check(&trusted, &trusted_elf([1; 8])).is_err());
     }
 
     #[test]

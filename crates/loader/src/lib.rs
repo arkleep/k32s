@@ -31,6 +31,13 @@ pub const ESP32: Layout = Layout {
     rodata: Window { start: 0x3F40_0000, len: 16 * FLASH_PAGE },
     data: Window { start: 0x3FA0_0000, len: 0x20_0000 },
 };
+// The low 0x500 bytes of the sandbox IRAM page belong to the vectors.
+pub const IRAM_CODE: Window = Window { start: 0x4009_E500, len: 0x1B00 };
+const ESP32_PACKED: Layout = Layout {
+    code: IRAM_CODE,
+    rodata: Window { start: 0, len: 0 },
+    data: ESP32.data,
+};
 pub const ESP32_TRUSTED: Layout = Layout {
     code: Window { start: 0x4030_0000, len: 16 * FLASH_PAGE },
     rodata: Window { start: 0x3F70_0000, len: 16 * FLASH_PAGE },
@@ -83,6 +90,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn packed(&self) -> bool {
+        IRAM_CODE.holds(self.entry, 1)
+    }
+
     pub fn segments(&self) -> &[Segment] {
         &self.segments[..self.count]
     }
@@ -167,6 +178,9 @@ pub fn plan(elf: &[u8], layout: &Layout) -> Result<Plan, Error> {
         return Err(Error::NotExecutable);
     }
     let entry = u32_at(elf, 24)?;
+    // Packed images have no user flash mappings. Select one layout for
+    // the whole image so mixed IRAM/flash program headers cannot sneak in.
+    let layout = if layout.code == ESP32.code && IRAM_CODE.holds(entry, 1) { &ESP32_PACKED } else { layout };
     let table = u32_at(elf, 28)?;
     let empty = Segment { kind: Kind::Data, vaddr: 0, offset: 0, file_len: 0, mem_len: 0 };
     let mut plan = Plan { entry, segments: [empty; MAX_SEGMENTS], count: 0 };
@@ -225,7 +239,11 @@ fn check(layout: &Layout, mut s: Segment, flags: u32) -> Result<Segment, Error> 
         return Err(Error::ExecutableData);
     }
     if kind != Kind::Data {
-        if s.offset % FLASH_PAGE != s.vaddr % FLASH_PAGE {
+        if layout.code == IRAM_CODE {
+            if flags & PF_X == 0 || !s.vaddr.is_multiple_of(4) || !s.file_len.is_multiple_of(4) {
+                return Err(Error::Misaligned);
+            }
+        } else if s.offset % FLASH_PAGE != s.vaddr % FLASH_PAGE {
             return Err(Error::Misaligned);
         }
         if s.file_len != s.mem_len {
@@ -283,6 +301,25 @@ mod tests {
     }
     fn fails(segments: &[Ph]) -> Error {
         plan(&elf(segments), &LAYOUT).unwrap_err()
+    }
+
+    #[test]
+    fn packed_code_stays_out_of_vectors_and_never_maps_flash() {
+        let start = IRAM_CODE.start;
+        let code = (start, 0x200, 0x100, 0x100, RX);
+        let packed = |segments: &[Ph]| {
+            let mut f = elf(segments);
+            f[24..28].copy_from_slice(&start.to_le_bytes());
+            plan(&f, &LAYOUT)
+        };
+        let p = packed(&[DATA, code]).unwrap();
+        assert!(p.packed());
+        assert!(!plan(&elf(&[CODE]), &LAYOUT).unwrap().packed());
+        for extra in [RODATA, CODE, (start - 4, 0x100, 4, 4, RX), (start + IRAM_CODE.len, 0x100, 4, 4, RX)] {
+            assert_eq!(packed(&[code, extra]).unwrap_err(), Error::OutsideWindow);
+        }
+        assert_eq!(packed(&[(start, 0x200, 5, 5, RX)]).unwrap_err(), Error::Misaligned);
+        assert_eq!(packed(&[(start, 0x200, 4, 4, 7)]).unwrap_err(), Error::WritableCode);
     }
 
     #[test]

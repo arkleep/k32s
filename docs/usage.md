@@ -58,6 +58,14 @@ cargo run --release -p k32s -- apply -f workloads/blinky.yaml
 
 Boards ask for changes every 5 seconds, so a new workload takes about 5 to 10 seconds to show as running.
 
+## Choosing a flash layout
+
+The default isolated workload linker script, [esp32.x](../sdk/esp32.x), packs ELFs in 4 KiB sectors. Update the CLI, server and board agent together, then rebuild and apply workloads to use it. The CLI detects the layout from the ELF. There is no manifest switch.
+
+The packed layout allows **6,912 bytes of instructions and literal pools**. The ELF can be much larger. Constants, initialized data, BSS and the stack must fit in `limits.memory`. A program with a large constant table may need a higher limit. The agent also keeps a private 6,912-byte code buffer per running instance.
+
+For larger code or large read-only tables, change the workload project's linker argument in `.cargo/config.toml` from `-T../sdk/esp32.x` to `-T../sdk/esp32-xip.x` and rebuild. This keeps code and constants in flash with dedicated 64 KiB pages. Existing execute-in-place binaries remain supported. Trusted apps always use dedicated pages.
+
 ## Manifest
 
 ```yaml

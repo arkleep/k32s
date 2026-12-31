@@ -7,7 +7,7 @@ use sandbox::{Exit, Native, Sandbox};
 use crate::flash::Partition;
 use crate::workload::{self, End, Host};
 
-const SLOT: u32 = loader::FLASH_PAGE;
+const SLOT: u32 = loader::FLASH_PAGE / 2;
 
 static STEADY_LINES: AtomicU32 = AtomicU32::new(0);
 static STEADY_BROKEN: AtomicU32 = AtomicU32::new(0);
@@ -121,7 +121,7 @@ pub fn run() {
     let images = Box::leak(Box::new(images));
     let (elf, bad_elf) = images.split_at(SLOT as usize);
     workload::spawn(c"steady", move || {
-        let mut steady = workload::load(elf, offset, 64 * 1024).expect("load steady");
+        let mut steady = workload::load(elf, offset, 64 * 1024, true).expect("load steady");
         println!("steady ended: {:?}", workload::run(&mut steady, &mut Output::new("steady", 0)));
         STEADY_BROKEN.fetch_add(1, Relaxed);
     });
@@ -135,7 +135,7 @@ pub fn run() {
         let (lines, scans) = (STEADY_LINES.load(Relaxed), SCANS.load(Relaxed));
         let started = Instant::now();
         let end = workload::spawn(c"misbehave", move || {
-            let mut bad = workload::load(elf, offset, 32 * 1024).expect("load misbehave");
+            let mut bad = workload::load(elf, offset, 32 * 1024, true).expect("load misbehave");
             run_for(&mut bad, &mut Output::new("misbehave", rule), Duration::from_millis(1500))
         });
         let end = end.join().unwrap();
@@ -240,7 +240,7 @@ extern "C" {
 }
 
 fn cost(elf: &[u8], offset: u32) {
-    let mut busy = workload::load(elf, offset, 32 * 1024).expect("load misbehave");
+    let mut busy = workload::load(elf, offset, 32 * 1024, true).expect("load misbehave");
     busy.enter();
     busy.set_result(19);
     let mut spent: Vec<u32> = (0..1000)

@@ -71,6 +71,8 @@ pub struct WorkloadSpec {
     pub name: String,
     pub image: String,
     pub size: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packed: bool,
     pub mode: Mode,
     pub restart: Restart,
     pub cpu_request: u32,
@@ -106,6 +108,8 @@ pub struct Capacity {
     pub cpu: u32,
     pub memory: u32,
     pub flash: u32,
+    #[serde(default)]
+    pub packed: bool,
     pub slots: u32,
 }
 
@@ -171,6 +175,7 @@ mod tests {
         let old = r#"{"node":"a","chip":"esp32","boot":1,"uptime_ms":10,"capacity":{"cpu":1000,"memory":100,"flash":100,"slots":6},"allow_trusted":false,"workloads":[]}"#;
         let mut status: NodeStatus = serde_json::from_str(old).unwrap();
         assert_eq!(status.agent, None);
+        assert!(!status.capacity.packed);
         status.agent = Some(AgentId([0xab; 8]));
         let json = serde_json::to_string(&status).unwrap();
         assert!(json.contains("abababababababab"));

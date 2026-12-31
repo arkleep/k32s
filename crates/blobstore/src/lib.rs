@@ -1,6 +1,5 @@
 use sha2::{Digest as _, Sha256};
 
-// Both ESP32 loaders execute directly from page-aligned flash.
 pub const PAGE: u32 = 0x1_0000;
 pub const SECTOR: u32 = 0x1000;
 const HEADER: u32 = PAGE;
@@ -39,10 +38,17 @@ pub struct Blob {
     pub digest: Digest,
     pub offset: u32,
     pub size: u32,
+    pub packed: bool,
 }
 impl Blob {
+    fn alignment(&self) -> u32 {
+        if self.packed { SECTOR } else { PAGE }
+    }
+    fn space(&self) -> u32 {
+        self.size.max(1).next_multiple_of(self.alignment())
+    }
     fn end(&self) -> u32 {
-        self.offset + self.size.div_ceil(PAGE).max(1) * PAGE
+        self.offset + self.space()
     }
 }
 
@@ -51,8 +57,6 @@ pub struct Upload {
     written: u32,
 }
 
-// Only the prefix [0, copied) is authoritative at target. The remaining
-// bytes are still at source. Never expose a split image to the loader.
 #[derive(Clone, Copy)]
 struct Move {
     source: Blob,
@@ -125,29 +129,52 @@ impl<F: Flash> Store<F> {
                 self.save(self.entries.clone(), None)?;
             }
         }
+        // Grow from opposite ends. There is one free extent in the middle,
+        // with no alignment gaps even when XIP and packed pulls alternate.
         let mut retained = Vec::with_capacity(self.entries.len());
-        let mut next = HEADER;
+        let mut moves = Vec::new();
+        let mut low = HEADER;
+        let mut high = HEADER + self.capacity();
         for blob in &self.entries {
-            let wanted = keep.contains(&blob.digest);
-            if (!wanted || blob.offset != next) && self.held.contains(blob) {
-                return Err(Error::InUse);
+            if !keep.contains(&blob.digest) {
+                if self.held.contains(blob) {
+                    return Err(Error::InUse);
+                }
+                continue;
             }
-            if wanted {
-                retained.push(*blob);
-                next += blob.end() - blob.offset;
+            retained.push(*blob);
+            if !blob.packed {
+                if blob.offset != low {
+                    moves.push((*blob, low));
+                }
+                low += blob.space();
             }
+        }
+        for blob in retained.iter().rev().take_while(|b| b.packed) {
+            high -= blob.space();
+            if blob.offset != high {
+                moves.push((*blob, high));
+            }
+        }
+        if moves.iter().any(|(b, _)| self.held.contains(b)) {
+            return Err(Error::InUse);
         }
         // Unpublish obsolete images before overwriting any of their sectors.
         if retained.len() != self.entries.len() {
             self.save(retained, None)?;
         }
-        let mut target = HEADER;
-        for i in 0..self.entries.len() {
-            let source = self.entries[i];
-            if source.offset != target {
-                self.relocate(Move { source, target, copied: 0 })?;
-            }
-            target = self.entries[i].end();
+        for (source, target) in moves {
+            self.relocate(Move { source, target, copied: 0 })?;
+        }
+        Ok(())
+    }
+
+    fn erase_padding(&mut self, blob: Blob) -> Result<(), F::Error> {
+        // A later XIP allocation can reuse an area that held several packed
+        // images. Do not expose their residual bytes in its final MMU page.
+        let from = blob.offset + blob.size.next_multiple_of(SECTOR);
+        if from < blob.end() {
+            self.flash.erase(from, blob.end() - from)?;
         }
         Ok(())
     }
@@ -156,23 +183,23 @@ impl<F: Flash> Store<F> {
         let blob = Blob { offset: m.target, ..m.source };
         let mut others = self.entries.clone();
         others.retain(|b| *b != m.source);
-        let mut upload = Upload { blob, written: m.copied };
         let mut sector = vec![0; SECTOR as usize];
-        // Copy forward by at most the gap before checkpointing. Retrying
-        // this batch after a reset can never erase its own source.
-        let gap = m.source.offset - m.target;
-        while m.copied < blob.size {
-            let end = m.copied.saturating_add(gap).min(blob.size);
-            while upload.written < end {
-                let part = &mut sector[..(end - upload.written).min(SECTOR) as usize];
-                self.flash.read(m.source.offset + upload.written, part)?;
-                self.write(&mut upload, part)?;
-            }
-            m.copied = end;
-            if end < blob.size {
+        let span = blob.size.next_multiple_of(SECTOR);
+        let gap = m.source.offset.abs_diff(m.target);
+        // As with memmove, copy away from the destination. Checkpoint before
+        // overwriting any source bytes needed to retry the current batch.
+        while m.copied < span {
+            let at = if blob.packed { span - m.copied - SECTOR } else { m.copied };
+            let part = &mut sector[..(blob.size - at).min(SECTOR) as usize];
+            self.flash.read(m.source.offset + at, part)?;
+            self.flash.erase(blob.offset + at, SECTOR)?;
+            self.flash.write(blob.offset + at, part)?;
+            m.copied += SECTOR;
+            if m.copied < span && m.copied.is_multiple_of(gap) {
                 self.save(others.clone(), Some(m))?;
             }
         }
+        self.erase_padding(blob)?;
         if !self.verified(blob)? {
             // Leave a corrupt image out of the directory so it can be pulled again.
             self.save(others, None)?;
@@ -184,16 +211,21 @@ impl<F: Flash> Store<F> {
         Ok(())
     }
 
-    pub fn begin(&self, digest: Digest, size: u32) -> Result<Upload, Error<F::Error>> {
+    pub fn begin(&self, digest: Digest, size: u32, packed: bool) -> Result<Upload, Error<F::Error>> {
         if self.moving.is_some() {
             return Err(Error::InUse);
         }
-        let offset = self.entries.last().map_or(HEADER, Blob::end);
-        let need = size.max(1).checked_next_multiple_of(PAGE).ok_or(Error::NoSpace)?;
-        if self.entries.len() >= MAX_ENTRIES || need > (HEADER + self.capacity()) - offset {
+        let low = self.entries.iter().rev().find(|b| !b.packed).map_or(HEADER, Blob::end);
+        let high = self.entries.iter().find(|b| b.packed).map_or(HEADER + self.capacity(), |b| b.offset);
+        let mut blob = Blob { digest, offset: low, size, packed };
+        let need = size.max(1).checked_next_multiple_of(blob.alignment()).ok_or(Error::NoSpace)?;
+        if self.entries.len() >= MAX_ENTRIES || need > high - low {
             return Err(Error::NoSpace);
         }
-        Ok(Upload { blob: Blob { digest, offset, size }, written: 0 })
+        if packed {
+            blob.offset = high - need;
+        }
+        Ok(Upload { blob, written: 0 })
     }
 
     pub fn write(&mut self, upload: &mut Upload, mut data: &[u8]) -> Result<(), Error<F::Error>> {
@@ -221,8 +253,10 @@ impl<F: Flash> Store<F> {
         if !self.verified(blob)? {
             return Err(Error::WrongHash);
         }
+        self.erase_padding(blob)?;
         let mut entries = self.entries.clone();
         entries.push(blob);
+        entries.sort_unstable_by_key(|b| b.offset);
         self.save(entries, None)?;
         Ok(blob)
     }
@@ -258,7 +292,9 @@ fn encode(sequence: u32, entries: &[Blob], moving: Option<Move>) -> Vec<u8> {
     let mut out: Vec<u8> = [magic, sequence, count].iter().flat_map(|w| w.to_le_bytes()).collect();
     for e in entries.iter().chain(moving.iter().map(|m| &m.source)) {
         out.extend(e.digest);
-        out.extend(e.offset.to_le_bytes());
+        // Offsets are sector aligned. Bit zero tags RAM-loaded images,
+        // leaving existing XIP records byte-for-byte compatible.
+        out.extend((e.offset | u32::from(e.packed)).to_le_bytes());
         out.extend(e.size.to_le_bytes());
     }
     if let Some(m) = moving {
@@ -288,9 +324,15 @@ fn decode(sector: &[u8], flash_size: u32) -> Option<Directory> {
     let mut entries = Vec::with_capacity(count);
     for i in 0..count {
         let at = 12 + i * ENTRY;
-        let blob = Blob { digest: sector[at..at + 32].try_into().unwrap(), offset: word(at + 32), size: word(at + 36) };
-        let space = blob.size.max(1).checked_next_multiple_of(PAGE)?;
-        if !blob.offset.is_multiple_of(PAGE) || blob.offset < HEADER || blob.offset.checked_add(space)? > flash_size {
+        let tagged = word(at + 32);
+        let blob = Blob {
+            digest: sector[at..at + 32].try_into().unwrap(),
+            offset: tagged & !1,
+            packed: tagged & 1 != 0,
+            size: word(at + 36),
+        };
+        let space = blob.size.max(1).checked_next_multiple_of(blob.alignment())?;
+        if !blob.offset.is_multiple_of(blob.alignment()) || blob.offset < HEADER || blob.offset.checked_add(space)? > flash_size {
             return None;
         }
         entries.push(blob);
@@ -299,12 +341,13 @@ fn decode(sector: &[u8], flash_size: u32) -> Option<Directory> {
         let source = entries.pop()?;
         let (target, copied) = (word(end), word(end + 4));
         if target < HEADER
-            || target >= source.offset
-            || !target.is_multiple_of(PAGE)
+            || !target.is_multiple_of(source.alignment())
+            || target.checked_add(source.space())? > flash_size
+            || if source.packed { target <= source.offset } else { target >= source.offset }
             || copied == 0
             || copied >= source.size
-            || !copied.is_multiple_of(PAGE)
-            || entries.iter().any(|b| b.end() > target && b.offset < source.end())
+            || !copied.is_multiple_of(target.abs_diff(source.offset))
+            || entries.iter().any(|b| b.end() > target.min(source.offset) && b.offset < target.max(source.offset) + source.space())
         {
             return None;
         }
@@ -313,7 +356,7 @@ fn decode(sector: &[u8], flash_size: u32) -> Option<Directory> {
         None
     };
     entries.sort_unstable_by_key(|b| b.offset);
-    if entries.windows(2).any(|w| w[0].end() > w[1].offset) {
+    if entries.windows(2).any(|w| w[0].end() > w[1].offset || (w[0].packed && !w[1].packed)) {
         return None;
     }
     Some(Directory { sequence: word(4), entries, moving })
@@ -393,11 +436,70 @@ mod tests {
         (0..len).map(|i| (i as u8).wrapping_mul(31) ^ seed ^ (i >> 8) as u8 ^ (i >> 16) as u8).collect()
     }
     fn put(store: &mut Store<Ram>, data: &[u8]) -> Result<Blob, Error<&'static str>> {
-        let mut upload = store.begin(digest(data), data.len() as u32)?;
+        let mut upload = store.begin(digest(data), data.len() as u32, false)?;
         for part in data.chunks(1000) {
             store.write(&mut upload, part)?;
         }
         store.commit(upload)
+    }
+
+    fn packed(store: &mut Store<Ram>, data: &[u8]) -> Blob {
+        let mut upload = store.begin(digest(data), data.len() as u32, true).unwrap();
+        store.write(&mut upload, data).unwrap();
+        store.commit(upload).unwrap()
+    }
+
+    #[test]
+    fn mixed_images_share_capacity_but_never_an_xip_page() {
+        let ram = Ram::new(4);
+        let mut store = Store::open(ram.clone()).unwrap();
+        let a = packed(&mut store, b"a");
+        let x = put(&mut store, b"x").unwrap();
+        let b = packed(&mut store, &content(2, 4097));
+        let y = put(&mut store, b"y").unwrap();
+        let c = packed(&mut store, &content(3, 13 * SECTOR as usize));
+        assert_eq!((x.offset, y.offset, c.offset), (PAGE, 2 * PAGE, 3 * PAGE));
+        assert_eq!((a.offset, b.offset), (4 * PAGE - SECTOR, 4 * PAGE - 3 * SECTOR));
+        assert!(matches!(store.begin([0; 32], 1, true), Err(Error::NoSpace)));
+        let mut store = Store::open(ram.clone()).unwrap();
+        store.compact(&[y.digest, c.digest]).unwrap();
+        check(&mut store, b"y", PAGE);
+        check(&mut store, &content(3, 13 * SECTOR as usize), 3 * PAGE + 3 * SECTOR);
+        store.compact(&[y.digest]).unwrap();
+        put(&mut store, b"new").unwrap();
+        let last = put(&mut store, b"last").unwrap();
+        assert_eq!(last.offset, 3 * PAGE);
+        assert!(ram.bytes.borrow()[3 * PAGE as usize + 4..].iter().all(|b| *b == 0xff));
+    }
+
+    #[test]
+    fn packed_moves_resume_from_the_high_end_after_power_loss() {
+        let ram = Ram::new(3);
+        let mut store = Store::open(ram.clone()).unwrap();
+        let first = packed(&mut store, b"stay");
+        packed(&mut store, b"delete");
+        let data = content(9, 3 * SECTOR as usize + 77);
+        let last = packed(&mut store, &data);
+        let keep = [first.digest, last.digest];
+        let initial = ram.bytes.borrow().clone();
+        let mut interrupted = 0;
+        for budget in [0, 100, 190, 300, 2350, 4400, 4520, 8499, 10_000, 12_920, 15_000] {
+            ram.bytes.borrow_mut().copy_from_slice(&initial);
+            *ram.budget.borrow_mut() = budget;
+            let mut store = Store::open(ram.clone()).unwrap();
+            let result = store.compact(&keep);
+            assert!(matches!(result, Ok(()) | Err(Error::Flash("power cut"))));
+            *ram.budget.borrow_mut() = usize::MAX;
+            let mut store = Store::open(ram.clone()).unwrap();
+            if store.moving.is_some() {
+                interrupted += 1;
+                assert!(store.find(&last.digest).is_none());
+            }
+            store.compact(&keep).unwrap();
+            check(&mut store, b"stay", first.offset);
+            check(&mut store, &data, last.offset + SECTOR);
+        }
+        assert!(interrupted >= 3);
     }
 
     #[test]
@@ -505,7 +607,7 @@ mod tests {
                 }
                 if store.moving.is_some() {
                     assert!(store.find(&keep[0]).is_none());
-                    assert!(matches!(store.begin([0; 32], 1), Err(Error::InUse)));
+                    assert!(matches!(store.begin([0; 32], 1, false), Err(Error::InUse)));
                 }
                 store.compact(&keep).unwrap();
                 check(&mut store, &b, PAGE);
@@ -550,10 +652,10 @@ mod tests {
     fn rejects_bad_uploads() {
         let mut store = Store::open(Ram::new(4)).unwrap();
         let data = content(1, 3000);
-        let mut upload = store.begin([7; 32], 3000).unwrap();
+        let mut upload = store.begin([7; 32], 3000, false).unwrap();
         store.write(&mut upload, &data).unwrap();
         assert_eq!(store.commit(upload), Err(Error::WrongHash));
-        let mut upload = store.begin(digest(&data), 3000).unwrap();
+        let mut upload = store.begin(digest(&data), 3000, false).unwrap();
         store.write(&mut upload, &data[..2999]).unwrap();
         assert_eq!(store.write(&mut upload, &data[..2]), Err(Error::TooLong));
         assert_eq!(store.commit(upload), Err(Error::WrongLength));

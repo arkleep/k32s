@@ -62,7 +62,7 @@ pub fn run() {
     let allow_trusted = config.as_ref().is_some_and(|c| c.allow_trusted);
     let blobs = Partition::find(c"blobs").expect("blobs partition");
     let board = Board::new(blobs, server.clone(), allow_trusted, last);
-    let capacity = Capacity { sram: None, cpu: 1000, memory: WORKLOAD_RAM, flash: board.flash_capacity(), slots: SLOTS as u32 };
+    let capacity = Capacity { sram: None, cpu: 1000, memory: WORKLOAD_RAM, flash: board.flash_capacity(), packed: true, slots: SLOTS as u32 };
     let status = NodeStatus {
         node: node_id(),
         chip: "esp32".into(),
@@ -72,8 +72,6 @@ pub fn run() {
         allow_trusted,
         agent: Some(trusted::agent_id()),
         problem: None,
-        // Compaction makes total assigned flash the only placement limit.
-        // Only older agents need the server to check a physical gap.
         stored: None,
         workloads: vec![],
     };

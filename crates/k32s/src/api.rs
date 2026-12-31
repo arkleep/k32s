@@ -13,6 +13,8 @@ pub struct Workload {
     pub kind: Kind,
     pub image: String,
     pub size: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub packed: bool,
     pub mode: Mode,
     pub replicas: u32,
     pub restart: Restart,

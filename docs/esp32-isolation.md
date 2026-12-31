@@ -33,6 +33,14 @@ Measured on the ESP32-WROVER-E (chip revision 3.0, 8 MB PSRAM) with ESP-IDF 6.1.
 14. **Keep the heap away from core 1's ROM data** (`0x3FFE4350`-`0x3FFE5230`, and the stack below `0x3FFE7E30`). The boot ROM clears it when core 1 is reset, and ESP-IDF gives this memory to the heap.
 15. **Take core 1 out of the workload before restarting the chip.** A software restart keeps core 1's process ID (rule 7), so core 1 can't start the new boot. The board then hangs for about 9 seconds until a watchdog resets it. The agent first blocks new entries into workloads, then resets core 1 into a small loop as the kernel. If core 1 fails to confirm kernel entry, the agent requests a full system reset through ROM. In a test with a workload that never waits, 6 of 6 restarts hung without this.
 
+## Packed images
+
+The agent can store multiple ELFs on the same 64 KiB physical flash page. Only the agent maps that page while loading an image. The packed workload's flash MMU entries are invalid and its flash code window stays closed. Its constants and mutable data live in its own PSRAM pages. Constants are writable inside that instance, so they cannot be used to protect data from the workload itself.
+
+The first 1,280 bytes of the reserved 8 KiB IRAM page contain the exception vectors and return gate. The remaining 6,912 bytes hold code and literal pools at `0x4009E500`. The loader checks segment boundaries and permissions. It rejects images that combine this layout with flash segments.
+
+Each packed instance has a zero-padded 6,912-byte code buffer on the agent heap. When the owner changes, the entry routine disables interrupts, replaces the whole program area and installs the incoming process ID. It clears the area for XIP workloads. The same owner can resume without recopying its program. This shares storage while keeping the other instances' bytes out of the running workload's address space. The limits on hostile code below still apply.
+
 ## Denied accesses are mostly invisible
 
 | Access | What the chip reports |
@@ -54,7 +62,7 @@ agent/flash.sh /dev/cu.usbserial-54790253961 --selftest
 
 Look for 40 passing cases, a final `RESULT PASS 0 failed` with at least one Wi-Fi scan, then `DONE`. Press Ctrl+] to leave the monitor. On 2026-12-29 the WROVER-E passed 40/40, completed 16 Wi-Fi scans and measured a median of 1,719 cycles per system call at 160 MHz.
 
-The self-test takes the last two 64 KiB pages of the agent partition for its two ELFs. The script checks all three sizes before flashing. This leaves the blob directory and stored images intact. The optional `--channel-stress` mode runs the 20-second channel reproducer on both cores before the isolation suite. It deliberately uses the channel API described in [design.md](design.md).
+The self-test puts the two packed ELFs in opposite halves of the last 64 KiB page of the agent partition. The script checks all three sizes before flashing. This leaves the blob directory and stored images intact. The optional `--channel-stress` mode runs the 20-second channel reproducer on both cores before the isolation suite. It deliberately uses the channel API described in [design.md](design.md).
 
 Run `agent/flash.sh /dev/cu.usbserial-54790253961 --no-monitor` to restore the normal agent and retain the board's settings. Use `k32s node flash` to replace the settings from `node.toml` as well.
 

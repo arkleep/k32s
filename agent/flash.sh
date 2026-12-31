@@ -14,11 +14,11 @@ while [ $# -gt 0 ]; do
       (cd ../workloads && cargo build --release)
       W=../workloads/target/xtensa-esp32-none-elf/release
       FEATURES=(--features ${1#--})
-      LIMIT=$((0x180000 - 2 * 0x10000))
+      LIMIT=$((0x180000 - 0x10000))
       for image in $W/steady $W/misbehave; do
-        [ $(stat -f %z $image) -le 65536 ] || { echo "$image exceeds one flash page"; exit 1; }
+        [ $(stat -f %z $image) -le 32768 ] || { echo "$image exceeds half a flash page"; exit 1; }
       done
-      PARTS+=(0x170000 $W/steady 0x180000 $W/misbehave) ;;
+      PARTS+=(0x180000 $W/steady 0x188000 $W/misbehave) ;;
     --usblink) FEATURES=(--features usblink) ;;
     --config) PARTS+=(0xe000 $2); shift ;;
     --no-monitor) MONITOR=0 ;;
